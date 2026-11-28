@@ -55,7 +55,8 @@ std::shared_ptr<const SwizzleTable> swizzle_table(uint32_t mode, uint32_t bytes,
   ADDR_HANDLE lib = library();
   // Z order (4KB_Z = 4, 64KB_Z = 8): addrlib refuses these for gfx10
   // textures. The surface is laid out like the S mode of the same block size;
-  // inside a block the elements follow a Morton curve (x bit first).
+  // inside a block the elements follow a Morton curve, y bit first (measured
+  // on GTA VI's BC7 loading screens: x first scrambles 4x4 blocks).
   const bool z_order = mode == 4 || mode == 8;
   const uint32_t layout_mode = z_order ? mode + 1 : mode;
   const uint64_t elements = uint64_t{width} * height;
@@ -109,8 +110,8 @@ std::shared_ptr<const SwizzleTable> swizzle_table(uint32_t mode, uint32_t bytes,
             const uint32_t bx = x % bw, by = y % bh;
             uint64_t morton = 0;
             for (uint32_t b = 0, out = 0; out < log_n; ++b) {
-              if ((1u << b) < bw && out < log_n) morton |= uint64_t{(bx >> b) & 1} << out++;
               if ((1u << b) < bh && out < log_n) morton |= uint64_t{(by >> b) & 1} << out++;
+              if ((1u << b) < bw && out < log_n) morton |= uint64_t{(bx >> b) & 1} << out++;
             }
             const uint64_t block = uint64_t{y / bh} * blocks_per_row + x / bw;
             t->offset[uint64_t{y} * width + x] = base + block * block_bytes + morton * bytes;

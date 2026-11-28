@@ -26,13 +26,13 @@ TEST(swizzle_linear_is_row_major) {
 }
 
 TEST(swizzle_4kb_z_is_morton_order) {
-  // 16-byte elements: a 4 KiB block holds 16x16 of them in Z (Morton) order
+  // 16-byte elements: a 4 KiB block holds 16x16 of them in Z (Morton) order, y bit first
   const auto t = swizzle_table(4 /*4KB_Z*/, 16, 16, 16, 1, false, 1);
   CHECK(t != nullptr);
-  CHECK_EQ(t->offset[1], 16u);           // (1, 0)
-  CHECK_EQ(t->offset[16], 32u);          // (0, 1)
+  CHECK_EQ(t->offset[16], 16u);          // (0, 1)
+  CHECK_EQ(t->offset[1], 32u);           // (1, 0)
   CHECK_EQ(t->offset[16 + 1], 48u);      // (1, 1)
-  CHECK_EQ(t->offset[2], 64u);           // (2, 0)
+  CHECK_EQ(t->offset[32], 64u);          // (0, 2)
   std::set<uint64_t> seen(t->offset.begin(), t->offset.end());
   CHECK_EQ(seen.size(), t->offset.size());
 }

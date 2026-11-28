@@ -946,6 +946,19 @@ class Renderer {
       const char* e = std::getenv("XBEM_LOG_UPLOADS");
       return e ? std::atoi(e) : -1;
     }();
+    // Development: raw swizzled bytes for offline layout work, named
+    // <mode>_<format>_<width>x<height>_<mips>_<address>.bin.
+    if (const char* dir = std::getenv("XBEM_DUMP_SWIZZLED"); dir && static_cast<int>(l.format) == log_format) {
+      static std::atomic<int> dumped{0};
+      if (dumped.fetch_add(1) < 24) {
+        const std::string name = std::format("{}/{}_{}_{}x{}_{}_{:x}.bin", dir, r->swizzle, l.format, m.width, m.height,
+                                             l.mips, r->gpu_va);
+        if (std::FILE* f = std::fopen(name.c_str(), "wb")) {
+          std::fwrite(scratch_.data(), 1, scratch_.size(), f);
+          std::fclose(f);
+        }
+      }
+    }
     if (std::getenv("XBEM_DUMP_TEXTURES") || static_cast<int>(l.format) == log_format) {
       uint64_t nonzero = 0;
       for (uint8_t b : scratch_) nonzero += b != 0;
