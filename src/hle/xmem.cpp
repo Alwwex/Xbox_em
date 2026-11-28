@@ -171,6 +171,39 @@ uint32_t host_protect(uint32_t protect) {
   return PAGE_READWRITE;
 }
 
+// GPU views. GTA VI reserves its 24 GiB of mappable memory twice, back to
+// back: a CPU view (read/write) and a GPU view (protection 0x801: no CPU
+// access, GPU visible) of the same size. It maps physical pages only into the
+// CPU view and gives the GPU the address at the same offset in the GPU view
+// (Bink's video frames: written by the CPU at 0x144f000000, sampled by the GPU
+// at 0x1a4f000000), so the console mirrors CPU-view mappings into the GPU
+// view. Here the GPU view is ordinary readable memory holding the same pages.
+struct GpuView {
+  uint64_t cpu = 0, size = 0, gpu = 0;
+};
+std::mutex g_views_mutex;
+std::vector<GpuView> g_gpu_views;
+uint64_t g_last_reserve = 0, g_last_reserve_size = 0;
+
+void note_reservation(uint64_t base, uint64_t size, uint32_t protect) {
+  std::lock_guard guard(g_views_mutex);
+  if ((protect & 0xFF) == PAGE_NOACCESS && (protect & 0x800) && size == g_last_reserve_size &&
+      base == g_last_reserve + g_last_reserve_size && size >= (1ull << 30)) {
+    g_gpu_views.push_back({g_last_reserve, size, base});
+    XBEM_INFO("xmem", "GPU view {:#x}-{:#x} mirrors the CPU view at {:#x}", base, base + size, g_last_reserve);
+  }
+  g_last_reserve = base;
+  g_last_reserve_size = size;
+}
+
+// The GPU-view address of CPU-view address `va`, or 0.
+uint64_t gpu_view_of(uint64_t va) {
+  std::lock_guard guard(g_views_mutex);
+  for (const GpuView& v : g_gpu_views)
+    if (va >= v.cpu && va < v.cpu + v.size) return v.gpu + (va - v.cpu);
+  return 0;
+}
+
 void* XBEM_GUEST_ABI hle_XMemVirtualAlloc(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                          uint64_t a5) {
   const uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
@@ -185,6 +218,7 @@ void* XBEM_GUEST_ABI hle_XMemVirtualAlloc(uint64_t a0, uint64_t a1, uint64_t a2,
     return nullptr;
   }
   void* p = virtual_alloc(reinterpret_cast<void*>(d.address), d.size, d.type, host_protect(d.protect), 0, caller);
+  if (p) note_reservation(reinterpret_cast<uint64_t>(p), d.size, d.protect);
   if (log || !p) {
     XBEM_WARN("xmem",
               "XMemVirtualAlloc({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) from {}: decoded address={:#x} size={:#x} "
@@ -539,6 +573,8 @@ bool map_page(uint64_t va, uint64_t frame, uint64_t caller) {
               va, st.vas.front(), st.vas.size(), describe_code_address(caller), g_phys.events.aliases);
   if (!platform::map_shared(va, kPhysPageSize, platform::Prot::RW, g_phys.handle, page_of_pfn(pfn) * kPhysPageSize))
     return false;
+  if (const uint64_t gpu = gpu_view_of(va))
+    platform::map_shared(gpu, kPhysPageSize, platform::Prot::RW, g_phys.handle, page_of_pfn(pfn) * kPhysPageSize);
   g_phys.va_pfn[va] = pfn;
   if (!here) st.vas.push_back(va);
   st.map_ms = run_ms();
@@ -552,6 +588,7 @@ bool unmap_page(uint64_t va) {
     forget_mapping(va, it->second);
     g_phys.va_pfn.erase(it);
   }
+  if (const uint64_t gpu = gpu_view_of(va)) platform::remap_anonymous(gpu, kPhysPageSize, platform::Prot::None);
   return platform::remap_anonymous(va, kPhysPageSize, platform::Prot::None);
 }
 

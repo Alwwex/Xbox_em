@@ -7,14 +7,24 @@
 # the title's main loop stopped right after the dump at 330 s. Logs belong
 # in ~/xbem-runs, never in the repository.
 #
-# The menus' timing varies between runs: a screenshot at 215 s (LOG.check.ppm)
+# The menus' timing varies between runs: a screenshot at CHECK_AT s (LOG.check.ppm)
 # shows whether the story load started (no white menu text); when it did not, the run is
 # stopped and started again (up to XBEM_RUN_TRIES times, default 3).
 set -u
 cd "$(dirname "$0")/.."
 LOG=$1; SECONDS_TOTAL=${2:-430}; shift; shift || true
 GAME=${XBEM_GAME_DIR:-/mnt/d/GTAVI/GTAVI}
-P="A@45,A@95,A@105,A@115,A@125,A@135,A@150,DOWN@158,A@161,DOWN@168,DOWN@170,A@172,A@185,DOWN@188,A@191,DOWN@194,A@197"
+# With saved settings (XGameSave, ~/.local/share/xbem/saves) the title shows
+# one screen ("ACCOUNT PICKER (Y)  XBEM (A)") and A starts the story load.
+# The first run without saves needs the whole settings sequence:
+# XBEM_FIRST_RUN=1.
+if [ -n "${XBEM_FIRST_RUN:-}" ]; then
+  P="A@45,A@95,A@105,A@115,A@125,A@135,A@150,DOWN@158,A@161,DOWN@168,DOWN@170,A@172,A@185,DOWN@188,A@191,DOWN@194,A@197"
+  CHECK_AT=215
+else
+  P=${XBEM_PRESS:-A@30,A@45}
+  CHECK_AT=${XBEM_CHECK_AT:-90}
+fi
 # Synchronous DirectStorage queues: with the asynchronous ones ~40 % of runs
 # stay on the story loading screen (a race not found yet). The title's
 # watchdog crashes deliberately when its main loop stalls 30 s, which the
@@ -41,7 +51,7 @@ print(bright * 1000 * 7 // max(1, n))' "$1" 2>/dev/null || echo 1000
 for try in $(seq 1 "${XBEM_RUN_TRIES:-3}"); do
   rm -f "$CHECK"
   timeout -s INT -k 30 "$SECONDS_TOTAL" ./build/bin/xbem run "$GAME" --continue-after-breakpoint --press "$P" \
-    --skip-fault 0x23cf683:11 --skip-fault 0x2215c35:11 --screenshot "$CHECK@215" "$@" > "$LOG" 2>&1 &
+    --skip-fault 0x23cf683:11 --skip-fault 0x2215c35:11 --screenshot "$CHECK@$CHECK_AT" "$@" > "$LOG" 2>&1 &
   RUN=$!
   sleep 2
   PID=$(pgrep -P "$RUN" | head -1)  # xbem itself (timeout forwards signals to it too)
@@ -49,7 +59,7 @@ for try in $(seq 1 "${XBEM_RUN_TRIES:-3}"); do
   until [ -s "$CHECK" ] || ! kill -0 "$PID" 2>/dev/null; do sleep 2; done
   sleep 1
   if [ -s "$CHECK" ] && [ "$(brightness "$CHECK")" -gt 5 ]; then
-    echo "try $try: still in the menus at 215 s - starting again" >&2
+    echo "try $try: still in the menus at $CHECK_AT s - starting again" >&2
     kill -INT "$PID" 2>/dev/null
     wait $RUN
     continue

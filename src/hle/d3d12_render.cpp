@@ -198,6 +198,11 @@ struct GpuImage {
   uint64_t last_render = 0;
   uint64_t uploaded_frame = 0;  // textures from guest memory: refreshed once per frame they are used
   uint64_t content_hash = 0;
+  // GPU-held images: a sparse hash of their guest memory, to notice the CPU
+  // writing it again (Bink decodes video frames into cleared textures).
+  uint64_t guest_probe = 0;
+  uint64_t guest_probe_render = 0;  // last_render when the probe was taken
+  bool guest_probe_valid = false;
   uint64_t last_used = 0;   // the present it was last looked up at (eviction)
   uint64_t bytes = 0;       // estimated memory
 };
@@ -751,6 +756,32 @@ class Renderer {
         std::memcpy(&format, r->desc + 32, 4);
         const VkFormat vf = vk_format(format);
         upload_texture(*g, r, format, vf >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && vf <= VK_FORMAT_BC7_SRGB_BLOCK);
+      } else if (!for_render && g->rendered && g->uploaded_frame != presents_ && r->gpu_va) {
+        // A GPU-held texture whose memory the CPU rewrote: its contents are the CPU's again.
+        g->uploaded_frame = presents_;
+        // Only while the GPU has not written it since the probe (render
+        // targets share memory with other resources in aliased heaps); images
+        // rendered every frame are never hashed.
+        uint64_t probe = 0;
+        if (g->guest_probe_render != g->last_render) {
+          g->guest_probe_render = g->last_render;
+          g->guest_probe_valid = false;
+        } else if (!g->guest_probe_valid) {
+          g->guest_probe = guest_probe(r);
+          g->guest_probe_valid = true;
+        } else if ((probe = guest_probe(r)) != g->guest_probe) {
+          g->guest_probe = probe;
+          g->rendered = false;
+          g->content_hash = 0;
+          uint32_t format;
+          std::memcpy(&format, r->desc + 32, 4);
+          const VkFormat vf = vk_format(format);
+          static std::atomic<int> logged{0};
+          if (logged.fetch_add(1) < 16)
+            XBEM_INFO("gpu", "texture {}x{} (format {}) at {:#x}: rewritten by the CPU after GPU writes - uploaded",
+                      g->image.width, g->image.height, format, r->gpu_va);
+          upload_texture(*g, r, format, vf >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && vf <= VK_FORMAT_BC7_SRGB_BLOCK);
+        }
       }
       return g;
     }
@@ -826,6 +857,20 @@ class Renderer {
     return raw;
   }
 
+  // A cheap fingerprint of a resource's guest memory: 64 bytes from up to
+  // 64 places spread over it (unreadable places count as zeros).
+  static uint64_t guest_probe(const ResourceState* r) {
+    const uint64_t size = std::max<uint64_t>(r->size, 64);
+    const uint64_t stride = std::max<uint64_t>(4096, (size / 64 + 4095) & ~4095ull);
+    uint64_t h = 1469598103934665603ull;
+    uint8_t buf[64];
+    for (uint64_t off = 0; off + 64 <= size; off += stride) {
+      if (!platform::safe_read(r->gpu_va + off, buf, 64)) std::memset(buf, 0, 64);
+      h = fnv1a(buf, 64, h);
+    }
+    return h;
+  }
+
   // Mip 0 of a texture from guest memory (the emulator's linear layout).
   void upload_texture(GpuImage& g, ResourceState* r, uint32_t format, bool block) {
     const TextureLayout l = linear_layout(r->desc);
@@ -835,6 +880,7 @@ class Renderer {
       return;
     }
     const MipLayout& m = l.mip[0];
+    // (format is logged with XBEM_LOG_UPLOADS)
     // Mip 0 of every array slice (each slice_stride apart), or all depth
     // slices of a 3D image's mip 0 (contiguous, slice_2d apart).
     const uint32_t layers = g.image.volume ? 1 : g.image.layers;
@@ -843,8 +889,24 @@ class Renderer {
     if (size > (64u << 20)) return;
     scratch_.resize(size);
     for (uint32_t k = 0; k < layers; ++k)
-      if (!platform::safe_read(r->gpu_va + k * l.slice_stride, scratch_.data() + k * one, one)) return;
+      if (!platform::safe_read(r->gpu_va + k * l.slice_stride, scratch_.data() + k * one, one)) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 16)
+          XBEM_INFO("gpu", "texture {}x{} format {} at {:#x} ({:#x} bytes): memory not readable - not uploaded", m.width,
+                    m.height, format, r->gpu_va + k * l.slice_stride, one);
+        return;
+      }
     const uint64_t hash = fnv1a(scratch_.data(), size);
+    static const int log_format = [] {
+      const char* e = std::getenv("XBEM_LOG_UPLOADS");  // a DXGI format: log its texture uploads
+      return e ? std::atoi(e) : -1;
+    }();
+    if (static_cast<int>(format) == log_format) {
+      uint64_t nonzero = 0;
+      for (uint8_t b : scratch_) nonzero += b != 0;
+      XBEM_INFO("gpu", "upload {}x{} format {} at {:#x}: {:#x} bytes, {:#x} non-zero, pitch {}{}", m.width, m.height,
+                format, r->gpu_va, size, nonzero, m.pitch_bytes, hash == g.content_hash ? " (unchanged)" : "");
+    }
     if (hash == g.content_hash) return;
     g.content_hash = hash;
     const VkDeviceSize at = ring_alloc(size, 16);
@@ -853,7 +915,6 @@ class Renderer {
     const uint32_t rows = block ? m.height_elements * 4 : m.height_elements;
     for (uint32_t k = 0; k < layers; ++k) copy_to_image(g.image, at + k * one, row_texels, rows, k);
     full_barrier();
-    (void)format;
   }
 
   // A texture in an RDNA2 swizzled layout: mip 0 of every slice gathered
@@ -881,7 +942,11 @@ class Renderer {
     const uint64_t hash = fnv1a(scratch_.data(), scratch_.size());
     if (hash == g.content_hash) return;
     g.content_hash = hash;
-    if (std::getenv("XBEM_DUMP_TEXTURES")) {
+    static const int log_format = [] {
+      const char* e = std::getenv("XBEM_LOG_UPLOADS");
+      return e ? std::atoi(e) : -1;
+    }();
+    if (std::getenv("XBEM_DUMP_TEXTURES") || static_cast<int>(l.format) == log_format) {
       uint64_t nonzero = 0;
       for (uint8_t b : scratch_) nonzero += b != 0;
       XBEM_INFO("gpu", "swizzled texture {}x{} format {} mode {} at {:#x}: {:#x} bytes, {:#x} non-zero", m.width,
