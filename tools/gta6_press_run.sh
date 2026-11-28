@@ -25,11 +25,14 @@ else
   P=${XBEM_PRESS:-A@30,A@45}
   CHECK_AT=${XBEM_CHECK_AT:-90}
 fi
-# Synchronous DirectStorage queues: with the asynchronous ones ~40 % of runs
-# stay on the story loading screen (a race not found yet). The title's
-# watchdog crashes deliberately when its main loop stalls 30 s, which the
-# emulator's heavy streaming causes: both crash instructions are skipped.
-export XBEM_DSTORAGE_SYNC=${XBEM_DSTORAGE_SYNC:-1}
+# DirectStorage queues run asynchronously (XBEM_DSTORAGE_SYNC=1: on the
+# title's threads). The stalls once seen with them came from a late, lower
+# fence signal of another queue (fence values are monotonic now); with
+# synchronous queues the render thread waited on the disk most of the time.
+# The title's watchdog crashes deliberately when its main loop stalls 30 s,
+# which the emulator's heavy streaming causes: both crash instructions are
+# skipped.
+export XBEM_DSTORAGE_SYNC=${XBEM_DSTORAGE_SYNC:-0}
 CHECK="$LOG.check.ppm"
 # Per mille of bright pixels in a PPM: the menus have white text (~20+), the
 # loading screen (black or dark red with a small spinner) next to none.

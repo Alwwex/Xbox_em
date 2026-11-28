@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <string>
@@ -83,6 +84,13 @@ void print_usage() {
 
 int main(int argc, char** argv) {
   std::vector<std::string> args(argv + 1, argv + argc);
+#if !defined(_WIN32)
+  // NVIDIA's own cache of built pipelines: the title's largest shaders take
+  // the driver tens of seconds each, and the default cache (1 GiB, trimmed
+  // when full) dropped them between runs. Settings the user made win.
+  setenv("__GL_SHADER_DISK_CACHE_SIZE", "12884901888", 0);
+  setenv("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1", 0);
+#endif
 
   // Global options before the command.
   size_t i = 0;

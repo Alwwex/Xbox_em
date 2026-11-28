@@ -513,6 +513,47 @@ bool emulate_sse4a(ucontext_t* uc) {
   return true;
 }
 
+// The title clears memory with loops of CLZERO, one 64-byte line at a time:
+//   0F 01 FC      clzero
+//   48 83 C0 40   add rax, 0x40
+//   4x 39|3B /r   cmp rax, reg
+//   72 F4         jb (back to the clzero)
+// Emulating each line cost a signal per 64 bytes (GTA VI's render thread
+// spent ~40 % of its time there). Such a loop is run to its end at once:
+// the lines up to the end register are zeroed, RAX and the flags are left
+// as the loop leaves them, and execution continues after the jb.
+bool emulate_clzero_loop(ucontext_t* uc) {
+  greg_t* g = uc->uc_mcontext.gregs;
+  const auto* c = reinterpret_cast<const uint8_t*>(g[REG_RIP]);
+  if (c[3] != 0x48 || c[4] != 0x83 || c[5] != 0xC0 || c[6] != 0x40) return false;
+  const uint8_t rex = c[7], op = c[8], m = c[9];
+  if ((rex & 0xF8) != 0x48 || (op != 0x39 && op != 0x3B) || (m >> 6) != 3) return false;
+  if (c[10] != 0x72 || c[11] != 0xF4) return false;
+  const int reg = ((m >> 3) & 7) | ((rex & 4) ? 8 : 0), rm = (m & 7) | ((rex & 1) ? 8 : 0);
+  // The other operand; RAX must be the left one (cmp rax, x).
+  int other;
+  if (op == 0x39 && rm == 0) other = reg;
+  else if (op == 0x3B && reg == 0) other = rm;
+  else return false;
+  static const int kRegs[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+                                REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
+  if (other == 0) return false;
+  const uint64_t end = static_cast<uint64_t>(g[kRegs[other]]);
+  uint64_t rax = static_cast<uint64_t>(g[REG_RAX]);
+  do {
+    auto* line = reinterpret_cast<uint64_t*>(rax & ~63ull);
+    for (int k = 0; k < 8; ++k) line[k] = 0;
+    rax += 0x40;
+  } while (rax < end);
+  uint64_t flags;
+  asm volatile("cmp %2, %1\n\tpushfq\n\tpop %0" : "=r"(flags) : "r"(rax), "r"(end) : "cc");
+  constexpr uint64_t kArith = 0x8D5;  // CF PF AF ZF SF OF
+  g[REG_EFL] = static_cast<greg_t>((static_cast<uint64_t>(g[REG_EFL]) & ~kArith) | (flags & kArith));
+  g[REG_RAX] = static_cast<greg_t>(rax);
+  g[REG_RIP] += 12;
+  return true;
+}
+
 // Returns true when execution can continue at the (possibly updated) RIP.
 bool handle_unsupported_instruction(ucontext_t* uc) {
   greg_t* g = uc->uc_mcontext.gregs;
@@ -541,10 +582,11 @@ bool handle_unsupported_instruction(ucontext_t* uc) {
   if (op == 0x1F && opsize && ((modrm >> 3) & 7) == 0) return true;  // patched by another thread meanwhile
   if (op == 0x01 && i == 0) {
     if (modrm == 0xFC) {  // CLZERO: zero the 64-byte line at RAX
+      note_patch(4, "CLZERO", rip);
+      if (emulate_clzero_loop(uc)) return true;
       auto* line = reinterpret_cast<uint64_t*>(static_cast<uint64_t>(g[REG_RAX]) & ~63ull);
       for (int k = 0; k < 8; ++k) line[k] = 0;
       g[REG_RIP] += 3;
-      note_patch(4, "CLZERO", rip);
       return true;
     }
     if (modrm == 0xFA || modrm == 0xFB) {  // MONITORX / MWAITX: wake up at once

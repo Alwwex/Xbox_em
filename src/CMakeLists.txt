@@ -12,6 +12,7 @@ add_library(xbem_core STATIC
   platform/cpu.cpp
   platform/thread.cpp
   platform/crash.cpp
+  platform/profiler.cpp
   platform/window.cpp
 
   loader/pe_image.cpp

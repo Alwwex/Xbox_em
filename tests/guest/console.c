@@ -280,6 +280,24 @@ static void test_zen2_instructions(void) {
   __asm__ volatile(".byte 0x0f, 0x01, 0xfc" ::"a"(p + 5) : "memory");   /* clzero: line of rax */
   CHECK(buf[63] == 0xEE && buf[64] == 0 && buf[127] == 0 && buf[128] == 0xEE);
 
+  /* The title's clearing loop (clzero; add rax,64; cmp rax,r10; jb back),
+   * run to its end at once on hosts without CLZERO: lines 1-2 cleared, rax
+   * and the flags as the loop leaves them. */
+  for (int i = 0; i < 256; ++i) buf[i] = 0xEE;
+  uint64_t rax_out = (uint64_t)(buf + 64);
+  uint8_t below = 1;
+  __asm__ volatile("mov %2, %%r10\n\t"
+                   "1: .byte 0x0f, 0x01, 0xfc\n\t" /* clzero */
+                   ".byte 0x48, 0x83, 0xc0, 0x40\n\t" /* add rax, 0x40 */
+                   ".byte 0x4c, 0x39, 0xd0\n\t"       /* cmp rax, r10 */
+                   ".byte 0x72, 0xf4\n\t"             /* jb 1b */
+                   "setb %1"
+                   : "+a"(rax_out), "=r"(below)
+                   : "r"(buf + 192)
+                   : "r10", "memory", "cc");
+  CHECK(buf[63] == 0xEE && buf[64] == 0 && buf[191] == 0 && buf[192] == 0xEE);
+  CHECK(rax_out == (uint64_t)(buf + 192) && below == 0);
+
   /* SSE4a bit fields (AMD only, emulated on Intel): INSERTQ / EXTRQ */
   uint64_t value = 0x1122334455667788ull, field = 0xAB, out = 0, control = 0x0808;
   __asm__ volatile("movq %1, %%xmm1\n\tmovq %2, %%xmm2\n\t"

@@ -191,7 +191,12 @@ Buffer Core::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hos
   VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   mai.pNext = &flags_info;
   mai.allocationSize = req.size;
-  mai.memoryTypeIndex = memory_type(req.memoryTypeBits, flags);
+  // Host-visible memory is read back by the CPU too (GPU output, the display
+  // image): uncached (write-combined) memory made those reads take most of
+  // a core. Cached memory where the device has it.
+  mai.memoryTypeIndex = host_visible ? memory_type(req.memoryTypeBits, flags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+                                     : UINT32_MAX;
+  if (mai.memoryTypeIndex == UINT32_MAX) mai.memoryTypeIndex = memory_type(req.memoryTypeBits, flags);
   if (mai.memoryTypeIndex == UINT32_MAX || fn_.vkAllocateMemory(device_, &mai, nullptr, &b.memory) != VK_SUCCESS) {
     fn_.vkDestroyBuffer(device_, b.buffer, nullptr);
     return {};

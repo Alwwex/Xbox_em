@@ -155,10 +155,15 @@ struct FenceState {
 std::mutex g_fences_mutex;
 std::vector<FenceState*> g_fences;
 
-void fence_signal(FenceState* f, uint64_t value) {
+// `monotonic`: a signal from a queue's work (DirectStorage queues each run
+// on their own worker thread) never lowers the value - the title signals
+// one fence from several queues with rising values, and a late, lower
+// signal of another queue undid a higher one, so its wait never ended.
+void fence_signal(FenceState* f, uint64_t value, bool monotonic = false) {
   std::vector<HANDLE> fire;
   {
     std::lock_guard lock(f->mutex);
+    if (monotonic && value < f->value) return;
     f->value = value;
     for (auto it = f->waiters.begin(); it != f->waiters.end();) {
       if (it->first <= value) {
@@ -1967,7 +1972,7 @@ void* create_headless_d3d12_device(const void* iid) {
 
 bool signal_d3d12_fence(void* fence, uint64_t value) {
   if (!is_fence(fence)) return false;
-  fence_signal(fence_of(fence), value);
+  fence_signal(fence_of(fence), value, true);
   return true;
 }
 

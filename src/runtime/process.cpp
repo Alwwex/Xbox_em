@@ -23,6 +23,7 @@
 #include "hle/registry.h"
 #include "platform/file_cache.h"
 #include "platform/crash.h"
+#include "platform/profiler.h"
 #include "platform/memory.h"
 #include "platform/window.h"
 #include "runtime/seh.h"
@@ -639,6 +640,7 @@ int Process::run() {
 
   platform::install_crash_handler(&describe_address);
   platform::install_thread_dump(&describe_address, &describe_call_site);
+  platform::start_profiler(&describe_address);
   platform::set_memory_describer(&describe_memory_for_reports);
   platform::set_view_finder(&hle::physical_views);
   platform::set_continue_after_breakpoint(options_.continue_after_breakpoint);
