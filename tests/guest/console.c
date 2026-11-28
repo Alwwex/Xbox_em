@@ -864,6 +864,122 @@ static void test_gdk_async_user(void) {
   ((CloseFn)VT(xu)[4])(xu, user);
 }
 
+/* XGameSave ({704c3f58-...}): a provider, an update that writes two blobs,
+ * then enumeration and reads (synchronous and asynchronous) of the saved
+ * container, and deletion. */
+static volatile int g_save_infos;
+static uint8_t save_container_cb(const void* info, void* context) {
+  const char* name = *(const char* const*)info;
+  if (gstreq(name, "test-container") && ((const uint32_t*)info)[4] == 2) g_save_infos += (int)(intptr_t)context;
+  return 1;
+}
+static uint8_t save_blob_cb(const void* info, void* context) {
+  (void)info;
+  ++*(int*)context;
+  return 1;
+}
+typedef struct {
+  const char* name;
+  uint32_t size;
+  uint8_t* data;
+} SaveBlob_;
+
+static void test_xgamesave(void) {
+  static const uint8_t save_clsid[16] = {0x58, 0x3f, 0x4c, 0x70, 0x29, 0xe6, 0xc2, 0x4c,
+                                         0xb1, 0x97, 0x30, 0x51, 0x1b, 0x99, 0x6f, 0xe2};
+  static const uint8_t save_iid[16] = {0xaf, 0xf3, 0xff, 0x1b, 0x4a, 0xf1, 0xa3, 0x40,
+                                       0x8e, 0x35, 0x9a, 0xda, 0x90, 0x65, 0x93, 0xf9};
+  static const uint8_t xuser_clsid[16] = {0x77, 0xd1, 0xac, 0x01, 0xf9, 0x91, 0x63, 0x47,
+                                          0xa3, 0x8e, 0xcc, 0xbb, 0x55, 0xce, 0x32, 0xe0};
+  typedef HRESULT (*AddFn)(void*, uint32_t, XAsyncBlock_*);
+  typedef HRESULT (*HandleOutFn)(void*, XAsyncBlock_*, void**);
+  typedef HRESULT (*StatusFn)(void*, XAsyncBlock_*, BOOL);
+  typedef HRESULT (*SizeFn)(void*, XAsyncBlock_*, size_t*);
+  typedef HRESULT (*InitAsyncFn)(void*, void*, const char*, uint8_t, XAsyncBlock_*);
+  typedef HRESULT (*NameFn)(void*, void*, const char*);
+  typedef HRESULT (*NameOutFn)(void*, void*, const char*, void**);
+  typedef HRESULT (*InfoFn)(void*, void*, const char*, void*, void*);
+  typedef HRESULT (*EnumFn)(void*, void*, void*, void*);
+  typedef HRESULT (*WriteFn)(void*, void*, const char*, const void*, size_t);
+  typedef void (*CloseFn)(void*, void*);
+  typedef HRESULT (*ReadFn)(void*, void*, const char**, uint32_t*, size_t, SaveBlob_*);
+  typedef HRESULT (*ReadAsyncFn)(void*, void*, const char**, uint32_t, XAsyncBlock_*);
+  typedef HRESULT (*ReadResultFn)(void*, XAsyncBlock_*, size_t, SaveBlob_*, uint32_t*);
+  typedef HRESULT (*AsyncFn)(void*, void*, XAsyncBlock_*);
+  typedef HRESULT (*AsyncResultFn)(void*, XAsyncBlock_*);
+  typedef HRESULT (*QuotaFn)(void*, void*, int64_t*);
+
+  void *gs = 0, *xu = 0, *user = 0, *provider = 0, *container = 0, *update = 0;
+  CHECK(QueryApiImpl(save_clsid, save_iid, &gs) == 0 && gs);
+  CHECK(QueryApiImpl(xuser_clsid, xuser_clsid, &xu) == 0 && xu);
+  XAsyncBlock_ add = {0, 0, 0, {0}};
+  CHECK(((AddFn)VT(xu)[7])(xu, 1, &add) == 0);
+  CHECK(((HandleOutFn)VT(xu)[8])(xu, &add, &user) == 0 && user);
+
+  XAsyncBlock_ init = {0, 0, 0, {0}};
+  CHECK(((InitAsyncFn)VT(gs)[4])(gs, user, "xbem-test", 0, &init) == 0);
+  CHECK(((StatusFn)VT(g_xasync)[3])(g_xasync, &init, 1) == 0);
+  CHECK(((HandleOutFn)VT(gs)[5])(gs, &init, &provider) == 0 && provider);
+  CHECK(((NameFn)VT(gs)[10])(gs, provider, "test-container") == 0); /* a clean start */
+  int64_t quota = 0;
+  CHECK(((QuotaFn)VT(gs)[7])(gs, provider, &quota) == 0 && quota > 0);
+
+  /* Not saved yet: no container information */
+  g_save_infos = 0;
+  CHECK(((InfoFn)VT(gs)[13])(gs, provider, "test-container", (void*)1, (void*)save_container_cb) == 0);
+  CHECK(g_save_infos == 0);
+
+  CHECK(((NameOutFn)VT(gs)[16])(gs, provider, "test-container", &container) == 0 && container);
+  CHECK(((NameOutFn)VT(gs)[23])(gs, container, "Test save", &update) == 0 && update);
+  CHECK(((WriteFn)VT(gs)[25])(gs, update, "settings", "brightness=7", 12) == 0);
+  CHECK(((WriteFn)VT(gs)[25])(gs, update, "profile/a b", "\x01\x02\x03", 3) == 0);
+  XAsyncBlock_ submit = {0, 0, 0, {0}};
+  CHECK(((AsyncFn)VT(gs)[28])(gs, update, &submit) == 0);
+  CHECK(((StatusFn)VT(g_xasync)[3])(g_xasync, &submit, 1) == 0);
+  CHECK(((AsyncResultFn)VT(gs)[29])(gs, &submit) == 0);
+  ((CloseFn)VT(gs)[24])(gs, update);
+
+  CHECK(((InfoFn)VT(gs)[13])(gs, provider, "test-container", (void*)1, (void*)save_container_cb) == 0);
+  CHECK(((EnumFn)VT(gs)[14])(gs, provider, (void*)10, (void*)save_container_cb) == 0);
+  CHECK(g_save_infos == 11);
+  int blobs = 0;
+  CHECK(((EnumFn)VT(gs)[18])(gs, container, &blobs, (void*)save_blob_cb) == 0 && blobs == 2);
+  blobs = 0;
+  CHECK(((InfoFn)VT(gs)[19])(gs, container, "prof", &blobs, (void*)save_blob_cb) == 0 && blobs == 1);
+
+  /* Synchronous read of one named blob; a too small buffer fails */
+  uint8_t buffer[256];
+  const char* names[1] = {"settings"};
+  uint32_t count = 1;
+  CHECK(((ReadFn)VT(gs)[20])(gs, container, names, &count, 30, (SaveBlob_*)buffer) == (HRESULT)0x80830007);
+  CHECK(((ReadFn)VT(gs)[20])(gs, container, names, &count, sizeof buffer, (SaveBlob_*)buffer) == 0);
+  SaveBlob_* b = (SaveBlob_*)buffer;
+  CHECK(count == 1 && gstreq(b[0].name, "settings") && b[0].size == 12 && memcmp(b[0].data, "brightness=7", 12) == 0);
+  const char* missing[1] = {"nothing"};
+  count = 1;
+  CHECK(((ReadFn)VT(gs)[20])(gs, container, missing, &count, sizeof buffer, (SaveBlob_*)buffer) == (HRESULT)0x80830008);
+
+  /* Asynchronous read of all blobs */
+  XAsyncBlock_ read = {0, 0, 0, {0}};
+  CHECK(((ReadAsyncFn)VT(gs)[21])(gs, container, 0, 0, &read) == 0);
+  size_t size = 0;
+  CHECK(((SizeFn)VT(g_xasync)[4])(g_xasync, &read, &size) == 0 && size == 2 * 24 + 12 + 9 + 3 + 12);
+  count = 0;
+  CHECK(((ReadResultFn)VT(gs)[22])(gs, &read, sizeof buffer, b, &count) == 0 && count == 2);
+  CHECK(gstreq(b[0].name, "profile/a b") && b[0].size == 3 && b[0].data[2] == 3);
+  CHECK(gstreq(b[1].name, "settings") && b[1].size == 12 && memcmp(b[1].data, "brightness=7", 12) == 0);
+
+  ((CloseFn)VT(gs)[17])(gs, container);
+  typedef HRESULT (*DeleteAsyncFn)(void*, void*, const char*, XAsyncBlock_*);
+  XAsyncBlock_ del = {0, 0, 0, {0}};
+  CHECK(((DeleteAsyncFn)VT(gs)[11])(gs, provider, "test-container", &del) == 0);
+  CHECK(((StatusFn)VT(g_xasync)[3])(g_xasync, &del, 1) == 0 && ((AsyncResultFn)VT(gs)[12])(gs, &del) == 0);
+  g_save_infos = 0;
+  CHECK(((EnumFn)VT(gs)[14])(gs, provider, (void*)1, (void*)save_container_cb) == 0 && g_save_infos == 0);
+  ((CloseFn)VT(gs)[6])(gs, provider);
+  ((CloseFn)VT(xu)[4])(xu, user);
+}
+
 /* Core Audio as the title's audio start-up uses it: one render device, its
  * mix format, a Spatial Audio stream whose event the emulator signals every
  * 10 ms, and static objects with 480-frame buffers. */
@@ -1553,6 +1669,7 @@ DWORD guest_main(void* peb) {
   test_audio();
   test_sandbox();
   test_gdk_async_user();
+  test_xgamesave();
   test_audio_endpoint();
   test_locale();
   test_time();

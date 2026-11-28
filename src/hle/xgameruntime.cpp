@@ -842,6 +842,9 @@ constexpr uint8_t kXPackageClsid[16] = {0x16, 0x60, 0x40, 0xaf, 0x50, 0xe8, 0xa8
 constexpr uint8_t kXUserClsid[16] = {0x77, 0xd1, 0xac, 0x01, 0xf9, 0x91, 0x63, 0x47,
                                      0xa3, 0x8e, 0xcc, 0xbb, 0x55, 0xce, 0x32, 0xe0};
 
+constexpr uint8_t kXGameSaveClsid[16] = {0x58, 0x3f, 0x4c, 0x70, 0x29, 0xe6, 0xc2, 0x4c,
+                                         0xb1, 0x97, 0x30, 0x51, 0x1b, 0x99, 0x6f, 0xe2};
+
 // The object implementing (`clsid`, `iid`), or null.
 void* api_implementation(const uint8_t clsid[16], const uint8_t iid[16]) {
   if (std::memcmp(clsid, kXSystemClsid, 16) == 0) {
@@ -861,6 +864,7 @@ void* api_implementation(const uint8_t clsid[16], const uint8_t iid[16]) {
     return object;
   }
   if (std::memcmp(clsid, kXUserClsid, 16) == 0) return xuser_api(iid);
+  if (std::memcmp(clsid, kXGameSaveClsid, 16) == 0) return xgamesave_api(iid);
   if (std::memcmp(clsid, kXPackageClsid, 16) == 0) {
     static const ProbeVtable vtable = gdk_vtable({{3, reinterpret_cast<void*>(&xpackage_identifier)},
                                                   {4, reinterpret_cast<void*>(&xpackage_is_packaged)},
@@ -934,7 +938,7 @@ ProbeVtable gdk_vtable(std::initializer_list<std::pair<int, void*>> slots) {
 ModuleDef make_xgameruntime_module() {
   ModuleDef m;
   m.name = "xgameruntime.dll";
-  m.description = "GDK game runtime: XSystem, XPackage, XTaskQueue, XAsync, XUser (XGameSave/XStore not bound)";
+  m.description = "GDK game runtime: XSystem, XPackage, XTaskQueue, XAsync, XUser (XGameSave in xgamesave.cpp; XStore not bound)";
   m.exports = {
       XBEM_HLE(XGameRuntimeInitialize), XBEM_HLE(XGameRuntimeInitializeWithOptions),
       XBEM_HLE(XGameRuntimeUninitialize), XBEM_HLE(XGameRuntimeIsFeatureAvailable), XBEM_HLE(XTaskQueueCreate),

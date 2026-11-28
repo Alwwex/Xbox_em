@@ -38,6 +38,7 @@ add_library(xbem_core STATIC
   hle/console_devices.cpp
   hle/audio_endpoint.cpp
   hle/xuser.cpp
+  hle/xgamesave.cpp
   hle/texture_layout.cpp
   gpu/gl_backend.cpp
   gpu/translate.cpp

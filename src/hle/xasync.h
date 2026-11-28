@@ -39,4 +39,7 @@ ProbeVtable gdk_vtable(std::initializer_list<std::pair<int, void*>> slots);
 // The XUser family object for `iid` (xuser.cpp); null for an unknown interface.
 void* xuser_api(const uint8_t iid[16]);
 
+// The XGameSave family object for `iid` (xgamesave.cpp); null for an unknown interface.
+void* xgamesave_api(const uint8_t iid[16]);
+
 }  // namespace xbem::hle
