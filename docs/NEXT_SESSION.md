@@ -84,3 +84,34 @@ builds - look for "building (" lines just before the abort).
   slots through the CFG thunk +0x56a2070.
 - Open: black display (tonemap ps 2c9c4 never drawn), crash at +0x4e9b578
   (null vtable, called from +0x2484ac4; runs 252 and 260).
+
+## 2026-11-28: native Linux machine is set up (start here)
+
+- Ubuntu 26.04 on an old 2.5" HDD (sda, slow: keep heavy I/O off it),
+  NVIDIA 580.178, GTX 1080 via the native Vulkan driver (no dzn/WSL).
+  RAM 15 GB, swap 3.9 GB on the HDD, 12 cores.
+- Game: Windows C: (Samsung 970 EVO NVMe, NTFS) mounted read-only via
+  ntfs3 at /mnt/c (fstab, UUID A402939747610717, nofail). Game dir:
+  `XBEM_GAME_DIR=/mnt/c/GTAVI/GTAVI tools/gta6_press_run.sh LOG SECONDS ...`
+- Intel Optane nvme0n1 (13.4 GB, no partitions) is unused - do not touch
+  it without asking; candidate for ~/.cache/xbem + swap if the HDD hurts.
+- Packages installed: cmake ninja mingw-w64 libvulkan-dev glslang-tools
+  libegl-dev libgl-dev libx11-dev. Build: `cmake -S . -B build -G Ninja
+  -DCMAKE_BUILD_TYPE=Release && cmake --build build -j12`; ctest 40/40 OK.
+- Disk cache (XBEM_DISK_CACHE) is now on by default only under WSL
+  (/dev/dxg) - commit "Files: local disk cache on by default only under WSL".
+- `git push` fails: no GitHub credentials yet (owner to run
+  `gh auth login` + `gh auth setup-git`). Commits are local until then.
+
+Measurements (runs native1 480 s, native2 600 s, logs in ~/xbem-runs):
+- No crash. 300 s: dark red loading screen; 450/580 s: black display
+  (same as WSL). Streaming fine from the NVMe.
+- Normal pipelines now build in well under a second (dzn: seconds to
+  minutes); run 2 took most from the SPIR-V + VkPipelineCache.
+- Remaining stall: two huge wave-mode graphics pipelines (vs 55ca1117a05a2024
+  ps ca881693eb625a8e, 473 KiB GLSL; vs 33aa6d04abc24647 ps be3743ab3c2428fa,
+  266 KiB) take ~100 s each in the NVIDIA compiler, render thread blocked.
+
+Next: on native NVIDIA try without the dzn workarounds (wave-mode fallback,
+XBEM_MAX_GLSL_KB, XBEM_WAVE_SUBMIT_MS splits) or make the wave shaders
+smaller/async so the scene is not blocked; then black display, green Bink.
