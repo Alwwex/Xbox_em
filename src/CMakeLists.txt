@@ -2,6 +2,7 @@ add_library(xbem_core STATIC
   common/log.cpp
   common/strings.cpp
   common/inflate.cpp
+  common/bcpack.cpp
   common/file.cpp
   common/xml.cpp
 

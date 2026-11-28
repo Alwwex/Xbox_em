@@ -36,6 +36,7 @@
 #include <thread>
 #include <vector>
 
+#include "common/bcpack.h"
 #include "common/inflate.h"
 #include "common/strings.h"
 #include "hle/d3d12_device.h"
@@ -222,6 +223,60 @@ std::string hex_qwords(const uint64_t* q, int n) {
 // from offset 0x10 one u64 per chunk - bits 0-25 file offset >> 8, 26-29
 // compression, 30-51 first virtual 4 KiB page, 52-63 padding bytes at the
 // end of its stored data; the last entry is the end of the file.
+// Decodes a DirectStorage compression format (options low byte): bit 0 zlib,
+// bits 1-4 the BC format of BCPack data (zlib first when both are set). The
+// .ttpf chunk types t < 8 are format 2t (BCPack), t = 8 zlib.
+InflateResult decode_format(uint32_t format, const uint8_t* in, size_t in_size, uint8_t* out, size_t out_size,
+                            size_t& produced) {
+  const int bc = static_cast<int>((format >> 1) & 15);
+  if (!bc) return inflate_auto(in, in_size, out, out_size, produced);
+  std::string error;
+  const auto tables = bcpack::default_tables(&error);
+  if (!tables) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) XBEM_WARN("dstorage", "BCPack data cannot be decoded: {}", error);
+    return InflateResult::BadData;
+  }
+  std::vector<uint8_t> unzipped;
+  if (format & 1) {
+    unzipped.resize(std::max<size_t>(in_size * 4, 1u << 16));
+    for (;;) {
+      size_t n = 0;
+      const InflateResult r = inflate_auto(in, in_size, unzipped.data(), unzipped.size(), n);
+      if (r == InflateResult::OutputFull && unzipped.size() < (256u << 20)) {
+        unzipped.resize(unzipped.size() * 2);
+        continue;
+      }
+      if (r != InflateResult::Ok) return r;
+      unzipped.resize(n);
+      break;
+    }
+    in = unzipped.data();
+    in_size = unzipped.size();
+  }
+  // Whole blocks: a window that ends inside a block is decoded up to it.
+  const size_t block = bcpack::block_bytes(bc);
+  if (!block) return InflateResult::BadData;
+  const size_t whole = (out_size + block - 1) / block * block;
+  std::vector<uint8_t> tmp;
+  uint8_t* dst = out;
+  if (whole != out_size) {
+    tmp.resize(whole);
+    dst = tmp.data();
+  }
+  if (!bcpack::decode(bc, in, in_size, dst, whole, *tables, &error)) {
+    static std::atomic<int> warned{0};
+    if (warned.fetch_add(1) < 8) XBEM_WARN("dstorage", "BCPack BC{} ({:#x} bytes into {:#x}): {}", bc, in_size, whole, error);
+    return InflateResult::BadData;
+  }
+  if (dst != out) std::memcpy(out, dst, out_size);
+  produced = out_size;
+  return InflateResult::Ok;
+}
+
+// The DirectStorage format of a .ttpf chunk type.
+uint32_t chunk_format(uint64_t type) { return type < 8 ? static_cast<uint32_t>(2 * type) : 1u; }
+
 struct ChunkTable {
   bool loaded = false;
   std::vector<uint64_t> entries;
@@ -257,7 +312,8 @@ const ChunkTable& chunk_table(FileState* file) {
   return t;
 }
 
-const DecodedChunk* decoded_chunk(FileState* file, uint64_t start, uint64_t compressed, uint64_t expected) {
+const DecodedChunk* decoded_chunk(FileState* file, uint64_t start, uint64_t compressed, uint64_t expected,
+                                  uint32_t format) {
   // Most recently used last. The pieces of texture arrays (one per slice,
   // slices of several chunks interleaved) come back to the same chunks many
   // times: a cache of up to 128 MiB of decoded data.
@@ -276,7 +332,7 @@ const DecodedChunk* decoded_chunk(FileState* file, uint64_t start, uint64_t comp
   g_decode_bytes += compressed;
   DecodedChunk c{file, start, std::vector<uint8_t>(expected)};
   size_t produced = 0;
-  const InflateResult r = inflate_auto(in.data(), in.size(), c.data.data(), c.data.size(), produced);
+  const InflateResult r = decode_format(format, in.data(), in.size(), c.data.data(), c.data.size(), produced);
   if (r != InflateResult::Ok && r != InflateResult::OutputFull) return nullptr;
   c.data.resize(produced);
   g_chunk_bytes += c.data.size();
@@ -342,7 +398,7 @@ bool shifted_chunk_piece(FileState* file, uint64_t offset, uint64_t compressed, 
       const size_t i = lo - 1;
       const uint64_t delta = virt - (t.first_page(i) << 12);
       if (delta < t.virtual_size(i) && t.file_offset(i) + delta == offset && ((t.entries[i] >> 26) & 0xf) != 0) {
-        c = decoded_chunk(file, t.file_offset(i), t.stored_size(i), t.virtual_size(i));
+        c = decoded_chunk(file, t.file_offset(i), t.stored_size(i), t.virtual_size(i), chunk_format((t.entries[i] >> 26) & 0xf));
         shift = delta;
       }
     }
@@ -360,7 +416,7 @@ bool shifted_chunk_piece(FileState* file, uint64_t offset, uint64_t compressed, 
     const uint64_t start = t.file_offset(i), delta = offset - start;
     if (delta >= 0x100000) break;
     if (((t.entries[i] >> 26) & 0xf) == 0 || t.stored_size(i) != compressed || delta >= t.virtual_size(i)) continue;
-    c = decoded_chunk(file, start, compressed, t.virtual_size(i));
+    c = decoded_chunk(file, start, compressed, t.virtual_size(i), chunk_format((t.entries[i] >> 26) & 0xf));
     shift = delta;
   }
   // Pieces of small resources start inside a page, and their size need not
@@ -369,7 +425,7 @@ bool shifted_chunk_piece(FileState* file, uint64_t offset, uint64_t compressed, 
     const size_t i = hi - 1;
     const uint64_t start = t.file_offset(i), delta = offset - start;
     if (((t.entries[i] >> 26) & 0xf) != 0 && delta < t.stored_size(i) && delta < t.virtual_size(i)) {
-      c = decoded_chunk(file, start, t.stored_size(i), t.virtual_size(i));
+      c = decoded_chunk(file, start, t.stored_size(i), t.virtual_size(i), chunk_format((t.entries[i] >> 26) & 0xf));
       shift = delta;
     }
   }
@@ -490,7 +546,7 @@ HRESULT execute_request(QueueState* q, const uint8_t* request, uint64_t caller) 
   std::vector<uint8_t> buffer(source_size);
   // (A piece inside a compressed chunk is taken from the decoded chunk; its
   // "source" may even lie past the end of the file.)
-  if (!file->read(offset, buffer.data(), source_size) && !(compression == 1 && inside_chunk(file, offset, w[9]))) {
+  if (!file->read(offset, buffer.data(), source_size) && !(compression != 0 && inside_chunk(file, offset, w[9]))) {
     static std::atomic<int> warned{0};
     if (warned.fetch_add(1) < 24)
       XBEM_WARN("dstorage", "{}: read of {:#x} bytes at {:#x} failed (file size {:#x}), from {}:{}", file->guest_path,
@@ -529,14 +585,14 @@ HRESULT execute_request(QueueState* q, const uint8_t* request, uint64_t caller) 
       produced = whole.size();
     } else {
       whole.resize(skip + dest_size);
-      if (compression == 1 && inside_chunk(file, offset, w[9]) &&
+      if (compression != 0 && inside_chunk(file, offset, w[9]) &&
           shifted_chunk_piece(file, offset, source_size, skip, dest_size, whole, produced, w[9])) {
         r = InflateResult::Ok;
         how = 2;
       } else {
-        r = inflate_auto(buffer.data(), buffer.size(), whole.data(), whole.size(), produced);
+        r = decode_format(compression, buffer.data(), buffer.size(), whole.data(), whole.size(), produced);
         if (r == InflateResult::OutputFull) r = InflateResult::Ok;
-        if (r != InflateResult::Ok && compression == 1 &&
+        if (r != InflateResult::Ok && compression != 0 &&
             shifted_chunk_piece(file, offset, source_size, skip, dest_size, whole, produced, w[9])) {
           r = InflateResult::Ok;
           how = 2;
@@ -581,16 +637,16 @@ HRESULT execute_request(QueueState* q, const uint8_t* request, uint64_t caller) 
   InflateResult r;
   {
     std::vector<uint8_t> whole(skip + dest_size);
-    if (compression == 1 && inside_chunk(file, offset, w[9]) &&
+    if (compression != 0 && inside_chunk(file, offset, w[9]) &&
         shifted_chunk_piece(file, offset, source_size, skip, dest_size, whole, produced, w[9])) {
       r = InflateResult::Ok;
     } else {
-      r = inflate_auto(buffer.data(), buffer.size(), whole.data(), whole.size(), produced);
+      r = decode_format(compression, buffer.data(), buffer.size(), whole.data(), whole.size(), produced);
     }
     // A piece shorter than its chunk (the title's int3 at +0x4ffd879): the
     // rest of the chunk is not wanted.
     if (r == InflateResult::OutputFull) r = InflateResult::Ok;
-    if ((r == InflateResult::BadData || r == InflateResult::Truncated) && compression == 1 &&
+    if ((r == InflateResult::BadData || r == InflateResult::Truncated) && compression != 0 &&
         shifted_chunk_piece(file, offset, source_size, skip, dest_size, whole, produced, w[9]))
       r = InflateResult::Ok;
     // (A physical destination only gets here with an undecodable format: its
