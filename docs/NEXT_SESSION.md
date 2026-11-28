@@ -115,3 +115,27 @@ Measurements (runs native1 480 s, native2 600 s, logs in ~/xbem-runs):
 Next: on native NVIDIA try without the dzn workarounds (wave-mode fallback,
 XBEM_MAX_GLSL_KB, XBEM_WAVE_SUBMIT_MS splits) or make the wave shaders
 smaller/async so the scene is not blocked; then black display, green Bink.
+
+## 2026-11-29: profiling on the native machine
+
+- **The game is on a spinning disk**: /mnt/c is /dev/sdb2, a WD20EZRZ
+  5400 rpm HDD (60 MB/s sequential, ~17 MB/s as the title reads), not
+  the Samsung 970 EVO (nvme1n1p2, not mounted). The root fs is an old
+  2.5" HDD too. Loading and in-scene streaming are disk-bound: the
+  DirectStorage workers spend ~98 % of their time in pread. Owner asked
+  to mount the NVMe / move the game there.
+- XBEM_PROFILE=<s> (CPU samples by place and thread) and
+  XBEM_PROFILE_WALL=guest-344,guest-260 (wall-clock host stacks: where a
+  thread waits). Resolve xbem+0x... with nm/addr2line on build/bin/xbem.
+  perf needs `kernel.perf_event_paranoid` <= 2 (root).
+- Fixed: CLZERO loops (40 % of the render thread), async DirectStorage by
+  default (fence values monotonic), cached host-visible memory, NVIDIA
+  pipeline cache 12 GiB.
+- Threads: 260 = main loop (polls 0x23cb280 with Sleep(1)), 344 = render
+  (in the scene waits ~95 % on job semaphores signalled from +0x6380),
+  340 = a job worker doing Bink/scene work, 268-336 = job workers
+  (idle on events from +0x1ad0e0f). +0x120734: the title's frame pacer
+  (Sleep(2) until the next frame time).
+- In the scene (~250 s): display black (all zero), ~4 frame events/s,
+  ~2000 dispatches/s, libnvidia-glvkspirv ~30 % of the CPU (pipelines
+  being built on first sight).
