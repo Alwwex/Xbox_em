@@ -36,8 +36,10 @@ constexpr uint64_t kBlock = 64ull << 10;
 // read from a file under /mnt/ is also written to a sparse file of the same
 // size under XBEM_DISK_CACHE_DIR (default ~/.cache/xbem/files), and a bitmap
 // next to it says which blocks are there. Later reads of those blocks - in
-// this run or the next ones - come from the local disk. XBEM_DISK_CACHE=0
-// turns it off; XBEM_DISK_CACHE_GB (default 120) caps what is added.
+// this run or the next ones - come from the local disk. On by default only
+// under WSL (/dev/dxg): on native Linux /mnt/ is a real mount, often a faster
+// disk than the home directory. XBEM_DISK_CACHE=0/1 forces it off/on;
+// XBEM_DISK_CACHE_GB (default 120) caps what is added.
 struct DiskCache {
   int fd = -1;               // the sparse copy
   uint8_t* bits = nullptr;   // 1 bit per block (mmap of the .bits file)
@@ -147,7 +149,9 @@ int open_file(const std::string& path) { return ::open(path.c_str(), O_RDONLY | 
 DiskCache* open_disk_cache(const std::string& path, int fd, uint64_t size) {
   static const bool on = [] {
     const char* v = std::getenv("XBEM_DISK_CACHE");
-    return !(v && *v == '0');
+    if (v && *v) return *v != '0';
+    struct stat dxg {};
+    return ::stat("/dev/dxg", &dxg) == 0;
   }();
   if (!on || path.rfind("/mnt/", 0) != 0 || size < kBlock) return nullptr;
   struct stat st {};
