@@ -218,3 +218,28 @@ smaller/async so the scene is not blocked; then black display, green Bink.
   GPU write-back (0 pages written back in crashing runs). Next: run with
   XBEM_CRASH_DUMP=1443c6b90:80,144da8830:70 to see whether the live code
   differs from the file.
+
+## 2026-11-29 (afternoon): the exe+0x4da8890 crash is solved
+
+- Root cause: the probe-object heuristic "zeroed stack output gets a new
+  object". The title calls a command allocator method (device.m9::method9,
+  from +0x188501) with a leftover r9 pointing at a register save slot of
+  fn 0x14325b4f0 further up the stack; that saved r13 (the loop counter of
+  0x43c6bea, = 0) became a probe object pointer. Found by bisecting with
+  conditional tracepoints `ADDR?r13>700000000000` (host heap range).
+  Zeroed outputs must now lie in the calling function's own frame (unwind
+  data from the return address) and not be a register save slot.
+- Same class: XboxBvhBuilder's SetName (slot 6) saw CreateComputePipeline-
+  State's leftover (riid, ppv) and replaced the new PSO with a probe child.
+  An output that already holds a probe object is left alone now.
+- CLZERO loops are rewritten at load (src/runtime/amd_patch.cpp), MONITORX/
+  MWAITX patched to NOPs: SIGILLs 805k -> 24k per 150 s.
+- Runs now go 400 s without a crash. At ~330 s the main loop stalls and the
+  title's watchdog fires (skip-faults), then systemd-oomd killed the run at
+  13 GB (cgroup peak incl. page cache; RSS ~8.7 GB). Display black.
+- Still open: 35 BVH-builder compute PSOs are created from DXIL bytecode
+  (CreateComputePipelineState(X), plain probe objects) - their dispatches
+  are skipped (raytracing only).
+- guest_console failed twice (0.3 s) in the first ctest right after a game
+  run, never when repeated - probably a resource still held by the dying
+  game process.
