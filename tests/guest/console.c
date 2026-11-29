@@ -1388,6 +1388,11 @@ static void test_headless_d3d12(void) {
    * may be a register the caller's caller saved). */
   void* not_ours = 0;
   CHECK(probe_out_from_child(device, &not_ours) == 0 && not_ours == 0);
+  /* ...nor an (interface ID, output) pair whose output already holds an
+   * object: leftover stack arguments of an earlier creation call. */
+  typedef HRESULT (*ProbeIidOutFn)(void*, uint64_t, uint64_t, uint64_t, const void*, void**);
+  void* existing = device;
+  CHECK(((ProbeIidOutFn)VT(device)[304])(device, 0, 0, 0, iid, &existing) == 0 && existing == device);
   /* ...and a probe method reached with a foreign `this` is logged, not trusted. */
   static uint64_t foreign_this[8];
   CHECK(((AnyFn)VT(device)[302])(foreign_this, 1) == 0);

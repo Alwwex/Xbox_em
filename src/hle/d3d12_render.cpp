@@ -2076,8 +2076,8 @@ public:
           std::string words;
           for (uint64_t x : w) words += std::format(" {:016x}", x);
           const std::string vt = w[0] ? describe_code_address(w[0]) : std::string();
-          note(std::format("pipeline {:#x} is not a known graphics pipeline - its draws are skipped; memory:{}{}", a[0],
-                           words, vt.empty() ? "" : " (word 0: " + vt + ")"));
+          note(std::format("pipeline {:#x} ({}) is not a known graphics pipeline - its draws are skipped; memory:{}{}",
+                           a[0], state_.pipeline_name, words, vt.empty() ? "" : " (word 0: " + vt + ")"));
         }
         break;
       }

@@ -177,6 +177,13 @@ uint64_t probe_call(ProbeObject* self, int slot, const uint64_t* args, uint64_t 
     if (!in_read_only_image_data(args[i]) || args[i + 1] < 0x10000 || args[i + 1] >= 0x800000000000ull) continue;
     uint8_t iid[16];
     if (!platform::safe_read(args[i], iid, 16)) continue;
+    // An output that already holds an object is a leftover of an earlier
+    // call (stack arguments past this method's own, e.g. SetName after
+    // CreateComputePipelineState): replacing that object loses it.
+    uint64_t current = 0, magic = 0;
+    if (platform::safe_read(args[i + 1], &current, 8) && current >= 0x10000 && (current & 7) == 0 &&
+        platform::safe_read(current + 8, &magic, 8) && magic == kProbeMagic)
+      continue;
     const std::string child = std::format("{}.m{}", self->name, slot);
     void* object = make_probe_object(child);
     if (!platform::safe_write(args[i + 1], &object, 8)) continue;  // not a writable output pointer
