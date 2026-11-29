@@ -379,6 +379,20 @@ class Translator {
         if (guard_open_ && body_.size() > at) body_.insert(at, "  }\n"), guard_open_ = false;
         continue;  // runs on the CPU (unless it reads an SGPR only the GPU knows)
       }
+      // DPP16 quad_perm in pixel shaders (derivatives by hand): the source
+      // from the lanes of this 2x2 quad, read before the instruction and
+      // outside the exec guard (all lanes of the quad take part).
+      if (insn.extension == rdna2::Instruction::Extension::Dpp16 && out_.stage == ShaderStage::Pixel) {
+        const uint32_t w1 = insn.words[1], ctrl = (w1 >> 8) & 0x1ff;
+        if (ctrl > 0xff) return fail(std::format("DPP control {:#x}", ctrl));
+        close_guard();
+        const std::string sv = vreg(w1 & 0xff);
+        line(std::format("{{ uint q0 = subgroupQuadBroadcast({0}, 0u), q1 = subgroupQuadBroadcast({0}, 1u), "
+                         "q2 = subgroupQuadBroadcast({0}, 2u), q3 = subgroupQuadBroadcast({0}, 3u);", sv));
+        line(std::format("  uint sel = ({:#x}u >> ((gl_SubgroupInvocationID & 3u) * 2u)) & 3u;", ctrl));
+        line("  dppv = sel == 0u ? q0 : sel == 1u ? q1 : sel == 2u ? q2 : q3; }");
+        dpp_ = uses_quad_ = true;
+      }
       // Vector instructions run only in lanes exec has on (once the program
       // has changed exec - `ex`, this lane's bit as a mask).
       const size_t mark = body_.size();
@@ -501,7 +515,7 @@ class Translator {
                          stage_limit, helper_limit));
       else
         line(std::format("while (blk != 0xffffffffu && ++guard < {:#x}u) {{", stage_limit));
-      line(std::format("if (guard == {:#x}u) {{ MemT(pc.mem).w[{}u] = {:#x}u; MemT(pc.mem).w[{}u] = blk; }}",
+      line(std::format("if (guard == {:#x}u) {{ mem_fb().w[{}u] = {:#x}u; mem_fb().w[{}u] = blk; }}",
                        stage_limit - 1, mem::kGuardWord, out_.tag, mem::kGuardBlockWord));
     }
     if (use_switch) line("switch (blk) {");
@@ -579,7 +593,7 @@ class Translator {
       line(std::format("{{ bool sth = {0}; uint stg = sth ? 0u : guard; uint stm = subgroupMax(stg), sts = subgroupAdd(stg), "
                        "stc = subgroupAdd(sth ? 0u : 1u);", helper));
       line(std::format("  if (!sth && gl_SubgroupInvocationID == subgroupBallotFindLSB(subgroupBallot(!sth))) {{ MemT st = "
-                       "MemT(pc.mem); uint was = atomicMax(st.w[{}u], stm); atomicAdd(st.w[{}u], sts); atomicAdd(st.w[{}u], "
+                       "mem_fb(); uint was = atomicMax(st.w[{}u], stm); atomicAdd(st.w[{}u], sts); atomicAdd(st.w[{}u], "
                        "stc); if (stm > was) st.w[{}u] = {:#x}u; }} }}",
                        mem::kStatWord, mem::kStatWord + 1, mem::kStatWord + 2, mem::kStatWord + 3, out_.tag));
     }
@@ -1626,6 +1640,7 @@ class Translator {
       return true;
     }
     if (s == kNull) return e = "0u", true;
+    if (s == 250 && dpp_) return e = "dppv", true;  // per-lane DPP16 quad_perm
     return fail(std::format("operand {}", s));
   }
 
@@ -1782,7 +1797,14 @@ class Translator {
           }
         } else if (insn.format == Format::Vop3) {
           if (v.src[2] < 106 && dyn_[v.src[2]]) cond = std::format("(sd{} != 0u)", v.src[2]);  // a lane mask (above)
-          else if (v.src[2] != kVccLo) return fail("v_cndmask with a condition other than vcc");
+          else if (is_sgpr_operand(v.src[2]) && v.src[2] < 106) {
+            // A mask the scalar run knows (uniform: 0 or all ones, as a
+            // rule): this lane's bit of it.
+            std::string m;
+            if (!src(v.src[2], insn, m)) return false;
+            cond = std::format("((({} >> (gl_SubgroupInvocationID & 31u)) & 1u) != 0u)", m);
+            uses_subgroup_id_ = true;
+          } else if (v.src[2] != kVccLo) return fail("v_cndmask with a condition other than vcc");
           if (v.neg & 1) a = std::format("({} ^ 0x80000000u)", a);
           if (v.neg & 2) b = std::format("({} ^ 0x80000000u)", b);
           if (v.abs & 1) a = std::format("({} & 0x7fffffffu)", a);
@@ -1994,6 +2016,43 @@ class Translator {
       else line(std::format("{{ uint64_t w = uint64_t({}) + uint64_t({}) + uint64_t({}); {} = uint(w); cmpv = (w >> 32) != uint64_t(0); }}", a, b, cin, vreg(v.dst)));
       const uint32_t sdst = insn.format == Format::Vop3 ? v.sdst : kVccLo;
       post_.push_back(ballot_store(sdst));
+      return true;
+    }
+    // Per-lane: the carry is this lane's bool (vcc) or a lane-mask SGPR
+    // (all ones or zero); lanes exec has off keep the VGPR and carry false.
+    if (!wave_ && (n == "v_add_co_u32" || n == "v_sub_co_u32" || n == "v_subrev_co_u32" || n == "v_add_co_ci_u32" ||
+                   n == "v_sub_co_ci_u32" || n == "v_subrev_co_ci_u32")) {
+      if (!src(v.src[0], insn, a) || !src(v.src[1], insn, b)) return false;
+      std::string cin = "0u";
+      if (n.ends_with("_ci_u32")) {
+        const uint32_t c = insn.format == Format::Vop3 ? v.src[2] : kVccLo;
+        if (c == kVccLo) cin = "uint(vcc)";
+        else if (c < 106 && dyn_[c]) cin = std::format("uint(sd{} != 0u)", c);
+        else if (c < 106) {
+          std::string m;
+          if (!src(c, insn, m)) return false;
+          cin = std::format("(({} >> (gl_SubgroupInvocationID & 31u)) & 1u)", m);
+          uses_subgroup_id_ = true;
+        } else return fail("carry-in operand");
+      }
+      if (n.find("subrev") != std::string_view::npos) std::swap(a, b);
+      const char* op = n.find("sub") != std::string_view::npos ? "-" : "+";
+      const uint32_t sdst = insn.format == Format::Vop3 ? v.sdst : kVccLo;
+      if (sdst != kVccLo && (sdst >= 105 || sdst == kNull)) {
+        if (sdst != kNull) return fail("carry into an SGPR other than vcc");
+      }
+      unguarded_ = true;
+      const std::string on = exec_written_ ? "ex != 0u" : "true";
+      line(std::format("{{ uint64_t w = uint64_t({}) {} uint64_t({}) {} uint64_t({}); bool on = {};", a, op, b, op, cin, on));
+      line(std::format("  if (on) {} = uint(w);", vreg(v.dst)));
+      if (sdst == kVccLo) line("  vcc = on && (w >> 32) != uint64_t(0); }");
+      else if (sdst == kNull) line("}");
+      else {
+        line(std::format("  sd{} = on && (w >> 32) != uint64_t(0) ? 0xffffffffu : 0u; }}", sdst));
+        dyn_[sdst] = mask_[sdst] = true;
+        if (pairs64_) line(std::format("sd{} = sd{};", sdst + 1, sdst)), dyn_[sdst + 1] = mask_[sdst + 1] = true;
+      }
+      if (exec_written_) uses_ex_ = true;
       return true;
     }
     // 64-bit shifts (result in a VGPR pair)
@@ -2870,6 +2929,18 @@ class Translator {
     else if (n == "s_lshr_b32") e = std::format("{} >> ({} & 31u)", a, b);
     else if (n == "s_min_u32") e = std::format("min({}, {})", a, b);
     else if (n == "s_max_u32") e = std::format("max({}, {})", a, b);
+    else if (n == "s_min_i32") e = std::format("uint(min(int({}), int({})))", a, b);
+    else if (n == "s_max_i32") e = std::format("uint(max(int({}), int({})))", a, b);
+    else if (n == "s_ashr_i32") e = std::format("uint(int({}) >> ({} & 31u))", a, b);
+    else if (n == "s_mul_hi_u32") e = std::format("uint((uint64_t({}) * uint64_t({})) >> 32)", a, b);
+    else if (n == "s_mul_hi_i32") e = std::format("uint((int64_t(int({})) * int64_t(int({}))) >> 32)", a, b);
+    else if (n == "s_not_b32") e = std::format("~{}", a);
+    else if (n == "s_orn2_b32") e = std::format("{} | ~{}", a, b);
+    else if (n == "s_bfm_b32") e = std::format("((1u << ({} & 31u)) - 1u) << ({} & 31u)", a, b);
+    else if (n == "s_bfe_u32")
+      e = std::format("(({0} >> 16) & 127u) == 0u ? 0u : bitfieldExtract({1}, int({0} & 31u), int(min(({0} >> 16) & 127u, 32u - ({0} & 31u))))", b, a);
+    else if (n == "s_bfe_i32")
+      e = std::format("(({0} >> 16) & 127u) == 0u ? 0u : uint(bitfieldExtract(int({1}), int({0} & 31u), int(min(({0} >> 16) & 127u, 32u - ({0} & 31u)))))", b, a);
     else if (n == "s_addk_i32") e = std::format("{} + {:#x}u", a, static_cast<uint32_t>(static_cast<int16_t>(w0 & 0xffff)));
     else if (n == "s_mulk_i32") e = std::format("{} * {:#x}u", a, static_cast<uint32_t>(static_cast<int16_t>(w0 & 0xffff)));
     else return fail("scalar operation on a GPU-side SGPR");
@@ -2974,6 +3045,8 @@ class Translator {
                     "}\n";
     g.replace(g.find("%CMP%"), 5, kCmpDepth);
     g.replace(g.find("%MEM%"), 5, mem::glsl_helpers(false));
+    if (uses_quad_) g.insert(g.find('\n') + 1, "#extension GL_KHR_shader_subgroup_quad : require\n");
+    if (uses_subgroup_id_ || uses_quad_) g.insert(g.find('\n') + 1, "#extension GL_KHR_shader_subgroup_basic : require\n");
     if (uses_fetch_format_) g += fetch_format_glsl();
     // Push constants: the vertex stage's per-draw words at offset 0, the pixel stage's at 8, the
     // guest memory table at 16.
@@ -2991,6 +3064,7 @@ class Translator {
         if (out_.color_targets & (1u << k)) g += std::format("layout(location = {}) out vec4 c_{};\n", k, k);
     }
     g += "void main() {\n  bool vcc = false;\n";
+    if (uses_quad_) g += "  uint dppv = 0u;\n";
     if (uses_ex_ || exec_written_) g += "  uint ex = 0xffffffffu;\n";
     const bool kills = exec_written_ && out_.stage == ShaderStage::Pixel && out_.color_targets != 0;
     if (kills) g += "  bool exported = false;\n";
@@ -3032,6 +3106,8 @@ class Translator {
   bool uses_ex_ = false;
   bool unguarded_ = false;        // the instruction just emitted handles exec itself
   bool guard_open_ = false;       // an `if (ex != 0u) {` is open
+  bool uses_subgroup_id_ = false;  // per-lane: gl_SubgroupInvocationID
+  bool uses_quad_ = false;        // per-lane: subgroup quad operations (DPP quad_perm)
   void close_guard() {
     if (guard_open_) line("}");
     guard_open_ = false;

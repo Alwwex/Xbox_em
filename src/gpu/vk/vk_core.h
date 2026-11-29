@@ -137,6 +137,10 @@ class Core {
   const std::string& device_name() const { return device_name_; }
 
   Buffer create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host_visible);
+  // Device memory the CPU can write (the PCIe BAR, 256 MiB on most cards):
+  // data the CPU writes once and shaders read often. Empty when the device
+  // has none.
+  Buffer create_bar_buffer(VkDeviceSize size, VkBufferUsageFlags usage);
   Image create_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage);
   // A 2D array (`layers`) or a 3D image (`volume`, `depth`). `view` is a 2D
   // view of layer 0 (2D) or the 3D view; `array_view` a 2D_ARRAY view of all

@@ -270,6 +270,11 @@ class Renderer {
       info = "cannot allocate the upload ring";
       return false;
     }
+    // Draw and dispatch words in device memory the CPU writes through the
+    // BAR: shaders read them often, the ring is system memory over PCIe
+    // (XBEM_BAR_DATA=0: in the ring).
+    if (const char* e = std::getenv("XBEM_BAR_DATA"); !e || *e != '0')
+      data_ring_ = core_.create_bar_buffer(kDataRingSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     {
       // The GPU's copy of guest memory (XBEM_GPU_MEMORY_MB, default 2048).
       const char* mb = std::getenv("XBEM_GPU_MEMORY_MB");
@@ -817,6 +822,7 @@ class Renderer {
     recording_ = false;
     memory_.end_submission();
     ring_offset_ = 0;
+    data_offset_ = 0;
     uploads_.clear();
   }
 
@@ -923,6 +929,30 @@ public:
     else write();
   }
 
+  // Room for a draw's or dispatch's words (`words` bytes, zero-padded to
+  // `size`): the device address.
+  VkDeviceAddress put_data(const void* words, VkDeviceSize bytes, VkDeviceSize size) {
+    if (data_ring_.mapped && size <= kDataRingSize) {
+      VkDeviceSize at = (data_offset_ + 15) & ~VkDeviceSize{15};
+      if (at + size > kDataRingSize) {
+        end_rendering();
+        submit();
+        begin();
+        at = 0;
+      }
+      data_offset_ = at + size;
+      // (write-combined memory: written once, in order)
+      auto* dst = static_cast<uint8_t*>(data_ring_.mapped) + at;
+      std::memcpy(dst, words, bytes);
+      if (size > bytes) std::memset(dst + bytes, 0, size - bytes);
+      return data_ring_.address + at;
+    }
+    const VkDeviceSize at = ring_alloc(size, 16);
+    std::memset(static_cast<uint8_t*>(ring_.mapped) + at, 0, size);
+    std::memcpy(static_cast<uint8_t*>(ring_.mapped) + at, words, bytes);
+    return ring_.address + at;
+  }
+
   VkDeviceSize ring_alloc(VkDeviceSize size, VkDeviceSize align) {
     VkDeviceSize at = (ring_offset_ + align - 1) & ~(align - 1);
     if (at + size > kRingSize) {
@@ -974,10 +1004,12 @@ public:
         std::memcpy(e + 1, words, 32);
         std::memcpy(e + 9, value, 16);
         e[0] = kind;
+        memory_.sync_words(static_cast<uint32_t>(e - t), kDescEntryWords);
         return;
       }
       // A full chain: start the table over (entries come back as misses).
       std::memset(t + kDescWord, 0, uint64_t{kDescEntries} * kDescEntryWords * 4);
+      memory_.sync_words(kDescWord, kDescEntries * kDescEntryWords);
       descriptors_ = 0;
       ++descriptor_table_resets_;
     }
@@ -1849,6 +1881,7 @@ public:
       // The GPU-side descriptor table holds image indices: start it over.
       using namespace gpu::mem;
       std::memset(memory_.table_words() + kDescWord, 0, uint64_t{kDescEntries} * kDescEntryWords * 4);
+      memory_.sync_words(kDescWord, kDescEntries * kDescEntryWords);
       descriptors_ = 0;
       ++descriptor_table_resets_;
     }
@@ -2609,13 +2642,8 @@ public:
                 state_.viewport.y, state_.viewport.width, state_.viewport.height, w[0], w[1]);
     }
     VkDeviceAddress data[2];
-    for (int k = 0; k < 2; ++k) {
-      const VkDeviceSize n = std::max<VkDeviceSize>(words[k].size() * 4, 16);
-      const VkDeviceSize at = ring_alloc(n, 16);
-      std::memset(static_cast<uint8_t*>(ring_.mapped) + at, 0, n);
-      std::memcpy(static_cast<uint8_t*>(ring_.mapped) + at, words[k].data(), words[k].size() * 4);
-      data[k] = ring_.address + at;
-    }
+    for (int k = 0; k < 2; ++k)
+      data[k] = put_data(words[k].data(), words[k].size() * 4, std::max<VkDeviceSize>(words[k].size() * 4, 16));
     const auto& f = core_.fn();
     // Index data for this draw.
     VkDeviceSize index_at = 0;
@@ -2662,11 +2690,12 @@ public:
     for (uint32_t first = 0; first < total; first += part) {
       if (first) {
         // The draw's data (push constants, indices) stays in the ring.
-        const VkDeviceSize keep = ring_offset_;
+        const VkDeviceSize keep = ring_offset_, keep_data = data_offset_;
         end_rendering();
         submit();
         begin();
         ring_offset_ = keep;
+        data_offset_ = keep_data;
       }
       const uint32_t n = std::min(part, total - first);
       if (slow) note_wave_work(cost_key, instanced ? 0 : 1, instanced ? n : 0,
@@ -2924,11 +2953,8 @@ public:
       if (!gpu::run_scalar(cs->shader, run, words)) return skip_dispatch("scalar run");
     }
     note_gpu_output(cs->shader, words);
-    const VkDeviceSize n = std::max<VkDeviceSize>(words.size() * 4, 16);
-    const VkDeviceSize at = ring_alloc(n, 16);
-    std::memset(static_cast<uint8_t*>(ring_.mapped) + at, 0, n);
-    std::memcpy(static_cast<uint8_t*>(ring_.mapped) + at, words.data(), words.size() * 4);
-    const VkDeviceAddress data = ring_.address + at;
+    const VkDeviceAddress data =
+        put_data(words.data(), words.size() * 4, std::max<VkDeviceSize>(words.size() * 4, 16));
     const auto& f = core_.fn();
     f.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     f.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, compute_layout_, 0, 1, &set_, 0, nullptr);
@@ -3009,6 +3035,9 @@ public:
   std::vector<HeapWindow> windows_;
   uint64_t next_window_ = kWindowStart;
   VkDeviceSize ring_offset_ = 0;
+  static constexpr VkDeviceSize kDataRingSize = 32ull << 20;
+  Buffer data_ring_;
+  VkDeviceSize data_offset_ = 0;
   std::map<std::pair<uint64_t, uint64_t>, VkDeviceAddress> uploads_;
   VkCommandPool pool_ = VK_NULL_HANDLE;
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;

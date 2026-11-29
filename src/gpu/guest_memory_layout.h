@@ -33,7 +33,12 @@
 namespace xbem::gpu::mem {
 
 constexpr uint32_t kChunkPages = 4096;  // 256 MiB per chunk
-constexpr uint32_t kMaxChunks = 256;
+constexpr uint32_t kMaxChunks = 255;
+// Words 510-511: the device address of the table in system memory, where
+// shaders write (misses, written pages, statistics). pc.mem may point at a
+// copy of the read-only parts in device memory (chunks, directory, leaves,
+// descriptor table: everything below kDescMissWord).
+constexpr uint32_t kFeedbackWord = 510;
 constexpr uint32_t kDirWord = 512, kDirEntries = 16384;  // covers addresses below 2^40
 constexpr uint32_t kLeafWord = kDirWord + kDirEntries;
 constexpr uint32_t kLeafEntries = 1024, kMaxLeaves = 4096;
@@ -69,11 +74,14 @@ constexpr uint64_t kDirect = 1ull << 63;
 
 // GLSL: gpa(va) translates a guest address for reading; with `writes` also
 // gpw(va) for writing (marks the part written). Both report pages without a
-// copy in the miss list. Needs `pc.mem` (uint64_t: the table's device
+// copy in the miss list (mem_fb: the part shaders write). Needs `pc.mem`
+// (uint64_t: the table's device
 // address).
 inline std::string glsl_helpers(bool writes) {
   const auto n = [](uint32_t v) { return std::to_string(v) + "u"; };
   return "layout(buffer_reference, std430, buffer_reference_align = 4) buffer MemT { uint w[]; };\n"
+         "MemT mem_fb() { MemT t = MemT(pc.mem); return MemT(packUint2x32(uvec2(t.w[" + n(kFeedbackWord) + "], t.w[" +
+         n(kFeedbackWord + 1) + "]))); }\n"
          "uint64_t mem_page(uint64_t va, out uint idx) {\n"
          "  MemT t = MemT(pc.mem);\n"
          "  idx = 0u;\n"
@@ -81,10 +89,11 @@ inline std::string glsl_helpers(bool writes) {
          "    uint leaf = t.w[" + n(kDirWord) + " + uint(va >> 26)];\n"
          "    if (leaf != 0u) idx = t.w[" + n(kLeafWord) + " + leaf * 1024u + (uint(va >> 16) & 1023u)];\n"
          "    if (idx == 0u) {\n"
+         "      MemT f = mem_fb();\n"
          "      uint pg = uint(va >> 16), bit = 1u << (pg & 31u), at = " + n(kMissedWord) + " + (pg >> 5);\n"
-         "      if ((t.w[at] & bit) == 0u && (atomicOr(t.w[at], bit) & bit) == 0u) {\n"
-         "        uint k = atomicAdd(t.w[" + n(kMissWord) + "], 1u);\n"
-         "        if (k < " + n(kMaxMisses) + ") t.w[" + n(kMissWord) + " + 1u + k] = pg;\n"
+         "      if ((f.w[at] & bit) == 0u && (atomicOr(f.w[at], bit) & bit) == 0u) {\n"
+         "        uint k = atomicAdd(f.w[" + n(kMissWord) + "], 1u);\n"
+         "        if (k < " + n(kMaxMisses) + ") f.w[" + n(kMissWord) + " + 1u + k] = pg;\n"
          "      }\n"
          "    }\n"
          "  }\n"
@@ -110,13 +119,14 @@ inline std::string glsl_helpers(bool writes) {
          "        t.w[e + 5u] == b.x && t.w[e + 6u] == b.y && t.w[e + 7u] == b.z && t.w[e + 8u] == b.w)\n"
          "      return uvec4(t.w[e + 9u], t.w[e + 10u], t.w[e + 11u], t.w[e + 12u]);\n"
          "  }\n"
+         "  MemT f = mem_fb();\n"
          "  uint bit = 1u << (h & 31u), at = " + n(kDescMissedWord) + " + ((h >> 5) & " + n(kDescMissedBits / 32 - 1) + ");\n"
-         "  if ((t.w[at] & bit) == 0u && (atomicOr(t.w[at], bit) & bit) == 0u) {\n"
-         "    uint k = atomicAdd(t.w[" + n(kDescMissWord) + "], 1u);\n"
+         "  if ((f.w[at] & bit) == 0u && (atomicOr(f.w[at], bit) & bit) == 0u) {\n"
+         "    uint k = atomicAdd(f.w[" + n(kDescMissWord) + "], 1u);\n"
          "    if (k < " + n(kMaxDescMisses) + ") {\n"
          "      uint m = " + n(kDescMissWord + 1) + " + k * " + n(kDescMissWords) + ";\n"
-         "      t.w[m] = kind; t.w[m + 1u] = a.x; t.w[m + 2u] = a.y; t.w[m + 3u] = a.z; t.w[m + 4u] = a.w;\n"
-         "      t.w[m + 5u] = b.x; t.w[m + 6u] = b.y; t.w[m + 7u] = b.z; t.w[m + 8u] = b.w;\n"
+         "      f.w[m] = kind; f.w[m + 1u] = a.x; f.w[m + 2u] = a.y; f.w[m + 3u] = a.z; f.w[m + 4u] = a.w;\n"
+         "      f.w[m + 5u] = b.x; f.w[m + 6u] = b.y; f.w[m + 7u] = b.z; f.w[m + 8u] = b.w;\n"
          "    }\n"
          "  }\n"
          "  return uvec4(0u, 0x00010001u, 0u, 0u);\n"
@@ -135,7 +145,7 @@ inline std::string glsl_helpers(bool writes) {
          "  uint idx; uint64_t a = mem_page(va, idx);\n"
          "  if (idx != 0u) {\n"
          "    uint bit = 1u << ((idx & 1u) * 16u + (uint(va >> 12) & 15u));\n"
-         "    MemT t = MemT(pc.mem);\n"
+         "    MemT t = mem_fb();\n"
          "    uint at = " + n(kWrittenWord) + " + (idx >> 1);\n"
          "    if ((t.w[at] & bit) == 0u) atomicOr(t.w[at], bit);\n"
          "  }\n"

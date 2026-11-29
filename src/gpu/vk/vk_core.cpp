@@ -176,6 +176,35 @@ uint32_t Core::memory_type(uint32_t bits, VkMemoryPropertyFlags flags) const {
   return UINT32_MAX;
 }
 
+Buffer Core::create_bar_buffer(VkDeviceSize size, VkBufferUsageFlags usage) {
+  Buffer b;
+  b.size = size;
+  VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  bci.size = size;
+  bci.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+  if (fn_.vkCreateBuffer(device_, &bci, nullptr, &b.buffer) != VK_SUCCESS) return {};
+  VkMemoryRequirements req{};
+  fn_.vkGetBufferMemoryRequirements(device_, b.buffer, &req);
+  VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+  flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+  VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  mai.pNext = &flags_info;
+  mai.allocationSize = req.size;
+  mai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  if (mai.memoryTypeIndex == UINT32_MAX || fn_.vkAllocateMemory(device_, &mai, nullptr, &b.memory) != VK_SUCCESS) {
+    fn_.vkDestroyBuffer(device_, b.buffer, nullptr);
+    return {};
+  }
+  fn_.vkBindBufferMemory(device_, b.buffer, b.memory, 0);
+  if (fn_.vkMapMemory(device_, b.memory, 0, size, 0, &b.mapped) != VK_SUCCESS) b.mapped = nullptr;
+  VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+  ai.buffer = b.buffer;
+  b.address = fn_.vkGetBufferDeviceAddress(device_, &ai);
+  return b;
+}
+
 Buffer Core::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host_visible) {
   Buffer b;
   b.size = size;

@@ -139,3 +139,38 @@ smaller/async so the scene is not blocked; then black display, green Bink.
 - In the scene (~250 s): display black (all zero), ~4 frame events/s,
   ~2000 dispatches/s, libnvidia-glvkspirv ~30 % of the CPU (pipelines
   being built on first sight).
+
+## 2026-11-29 (night): speed work in the story scene
+
+- Game now on the NVMe: `/mnt/nvme/GTAVI/GTAVI` (read-only, mounted by
+  hand: `sudo mount -o ro /dev/nvme1n1p2 /mnt/nvme`), the default of
+  `tools/gta6_press_run.sh` (runs in a no-swap systemd scope).
+- Scene throughput (dispatches per 30 s) ~70-90k -> ~250-300k: one
+  submission per ExecuteCommandLists, fast texture hashes, guarded memcpy
+  for safe_read, scans of only GPU-written pages, async execute.
+- XBEM_GPU_PROFILE=1: GPU time per shader pair every 10 s (timestamps),
+  plus "before ps ..." entries for uploads/copies/barriers recorded before
+  a draw. XBEM_PS_STATS=<ps hash>: vertex/fragment invocations a draw.
+  XBEM_TRIVIAL_PS=<hash> (+ XBEM_PS_EXPERIMENT=notex|nomem),
+  XBEM_TRACE_PS=<hash> logs draw state (depth/stencil/cull registers).
+- Hot draw: vs fef683bb3ab130c5 + ps 5bc43bec3577a62b, light volumes
+  (144 indices x 150-460 instances, stencil EQUAL mask 0x18, depth GEQUAL,
+  cull back), was 25-30 ms a draw and 50-70 % of GPU time. Now per-lane
+  (exec emulation + waterfall loops), ~17-21 ms after moving draw words
+  to BAR memory. Shading is NOT the main cost (the trivial-PS and notex
+  experiments): guest memory and the draw data live in system memory
+  read over PCIe; the GPU sits at 30-50 % load and ~56 W.
+- BAR memory (DEVICE_LOCAL|HOST_VISIBLE, 246 MiB heap): draw/dispatch
+  words (XBEM_BAR_DATA=0 off) and the read-only part of the guest memory
+  table (XBEM_BAR_TABLE=0 off; shaders write misses/written bits to the
+  system-memory table at words 510-511 via mem_fb()). Next idea: hot
+  guest pages (constant buffers) in device memory too.
+- Renderer now has stencil (D32S8, DB_STENCIL_CONTROL/REFMASK from the
+  state blob, OMSetStencilRef), face culling (PA_SU_SC_MODE_CNTL, 12
+  dwords before the blend block), early fragment tests where safe, direct
+  addresses for read-only contiguous buffers.
+- Per-lane coverage (gfxcov): ~2500 of 9991 PS and ~575 of 1340 VS per
+  lane; top remaining reasons: DPP quad_perm operands (operand 250),
+  s_cselect_b64 exec, scc loops, s_cbranch_vccz.
+- 716 of 2680 compute shaders (27 %) are still refused by
+  XBEM_MAX_GLSL_KB=960 (a dzn-era limit) - worth retrying on NVIDIA.

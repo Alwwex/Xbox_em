@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstring>
+
 // The GPU's copy of guest memory: 64 KiB pages in a pool of host-visible
 // Vulkan memory and the table translated shaders look addresses up in
 // (layout in gpu/guest_memory_layout.h). Guest pages are copied in when a
@@ -33,7 +35,12 @@ class GuestMemory {
   bool init(Core& core, uint64_t budget_bytes, std::string& error);
   bool ready() const { return table_.mapped != nullptr; }
   // The table's device address (the shaders' pc.mem).
-  VkDeviceAddress table_address() const { return table_.address; }
+  VkDeviceAddress table_address() const { return fast_.address ? fast_.address : table_.address; }
+  // After the CPU changed words [first, first + count) of the read-only
+  // part (the descriptor table): the device copy too.
+  void sync_words(uint32_t first, uint32_t count) {
+    if (fast_.mapped) std::memcpy(static_cast<uint32_t*>(fast_.mapped) + first, words() + first, uint64_t{count} * 4);
+  }
   // The table itself (layout in gpu/guest_memory_layout.h), for the parts the
   // renderer keeps (the descriptor table).
   uint32_t* table_words() const { return words(); }
@@ -102,6 +109,10 @@ class GuestMemory {
   uint64_t snapshot_bytes_ = 0;
 
   uint32_t* words() const { return static_cast<uint32_t*>(table_.mapped); }
+  // A word of the read-only part written: the device copy too.
+  void sync(const uint32_t* w) {
+    if (fast_.mapped) static_cast<uint32_t*>(fast_.mapped)[w - words()] = *w;
+  }
   uint8_t* page_data(uint32_t idx) const;
   uint32_t* entry(uint64_t va, bool create);
   bool allocate_chunk_for(uint32_t idx);
@@ -117,6 +128,10 @@ class GuestMemory {
 
   Core* core_ = nullptr;
   Buffer table_;
+  // The read-only part of the table (below kDescMissWord) in device memory
+  // the CPU writes through the BAR (shaders read it on every guest memory
+  // access); empty without such memory (XBEM_BAR_TABLE=0).
+  Buffer fast_;
   std::vector<Buffer> chunks_;
   std::vector<Page> pages_;  // by pool index; [0] is the scratch page
   std::vector<uint32_t> free_;

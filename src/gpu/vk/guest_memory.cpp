@@ -29,6 +29,13 @@ bool GuestMemory::init(Core& core, uint64_t budget_bytes, std::string& error) {
     return false;
   }
   std::memset(table_.mapped, 0, uint64_t{kTableWords} * 4);
+  words()[kFeedbackWord] = static_cast<uint32_t>(table_.address);
+  words()[kFeedbackWord + 1] = static_cast<uint32_t>(table_.address >> 32);
+  if (const char* e = std::getenv("XBEM_BAR_TABLE"); !e || *e != '0') {
+    fast_ = core.create_bar_buffer(uint64_t{kDescMissWord} * 4, kUsage);
+    if (fast_.mapped) std::memcpy(fast_.mapped, table_.mapped, uint64_t{kDescMissWord} * 4);
+    else fast_ = {};
+  }
   budget_pages_ = static_cast<uint32_t>(
       std::clamp<uint64_t>(budget_bytes / kPage, 2 * kChunkPages, uint64_t{kMaxChunks} * kChunkPages));
   pages_.emplace_back();  // the scratch page
@@ -52,6 +59,8 @@ bool GuestMemory::allocate_chunk_for(uint32_t idx) {
     const uint32_t k = static_cast<uint32_t>(chunks_.size());
     words()[k * 2] = static_cast<uint32_t>(b.address);
     words()[k * 2 + 1] = static_cast<uint32_t>(b.address >> 32);
+    sync(&words()[k * 2]);
+    sync(&words()[k * 2 + 1]);
     chunks_.push_back(b);
   }
   return true;
@@ -72,6 +81,7 @@ uint32_t* GuestMemory::entry(uint64_t va, bool create) {
       return nullptr;
     }
     dir = leaves_++;
+    sync(&dir);
   }
   return &words()[kLeafWord + dir * kLeafEntries + ((va >> 16) & (kLeafEntries - 1))];
 }
@@ -110,7 +120,7 @@ uint32_t GuestMemory::allocate() {
 void GuestMemory::release(uint32_t idx) {
   Page& p = pages_[idx];
   for (uint64_t va : p.vas)
-    if (uint32_t* e = entry(va, false); e && *e == idx) *e = 0;
+    if (uint32_t* e = entry(va, false); e && *e == idx) *e = 0, sync(e);
   if (p.id) {
     pg::unwatch(p.id);
     by_id_.erase(p.id);
@@ -148,6 +158,7 @@ bool GuestMemory::require(uint64_t va, uint64_t size) {
       ++stats_.uploaded;
     }
     *e = idx;
+    sync(e);
     pages_[idx].vas.push_back(p);
     pages_[idx].last_use = serial_;
     any = true;
@@ -180,6 +191,7 @@ void GuestMemory::forget_range(uint64_t va, uint64_t size) {
     if (uint32_t* e = entry(p, false); e && *e) {
       const uint32_t idx = *e;
       *e = 0;
+      sync(e);
       auto& vas = pages_[idx].vas;
       vas.erase(std::remove(vas.begin(), vas.end(), p), vas.end());
       // An anonymous page's contents went with its address; a physical page
@@ -210,6 +222,7 @@ void GuestMemory::map_alias(const Alias& a) {
       vas.erase(std::remove(vas.begin(), vas.end(), w), vas.end());
     }
     *we = *re;
+    sync(we);
     pages_[*re].vas.push_back(w);
   }
 }
