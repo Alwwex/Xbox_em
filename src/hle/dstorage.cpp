@@ -31,6 +31,7 @@
 #include <cstring>
 #include <format>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -191,6 +192,10 @@ struct QueueState {
     uint64_t object;     // status array / fence / event handle
     uint64_t value;      // status index / fence value
     uint64_t caller;
+    // A physical destination's frame numbers, copied at Submit (words[1]
+    // then points here): the title refills its frame array for the next
+    // batch after Submit returns, while the worker may not have run yet.
+    std::shared_ptr<std::vector<uint64_t>> frames;
   };
   std::vector<Pending> pending;  // waiting for Submit
   // Released work, run in order by the worker thread.
@@ -985,6 +990,18 @@ void drain(QueueState* q) {
   {
     std::lock_guard lock(q->mutex);
     work.swap(q->pending);
+  }
+  for (QueueState::Pending& p : work) {
+    const uint64_t* w = p.words;
+    if (p.kind != QueueState::Pending::Request || !(w[0] & 0x200000) || w[1] < 0x10000 || !w[3] ||
+        w[3] >= (1ull << 32))
+      continue;
+    const uint64_t skip = w[2] < (1ull << 32) ? w[2] : 0;
+    const uint64_t pages = (skip + w[3] + 0xffff) >> 16;
+    auto frames = std::make_shared<std::vector<uint64_t>>(pages);
+    if (!platform::safe_read(w[1], frames->data(), pages * 8)) continue;
+    p.words[1] = reinterpret_cast<uint64_t>(frames->data());
+    p.frames = std::move(frames);
   }
   release(q, std::move(work));
 }
