@@ -77,6 +77,32 @@ uint64_t fnv1a(const void* data, size_t size, uint64_t h = 1469598103934665603ul
   return h;
 }
 
+// A fast content hash for texture data (fnv1a goes a byte at a time: the
+// per-frame change checks of every sampled texture took a quarter of the
+// submitting thread). Four independent 64-bit lanes, 32 bytes per step.
+uint64_t content_hash(const void* data, size_t size) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  constexpr uint64_t k1 = 0x9E3779B185EBCA87ull, k2 = 0xC2B2AE3D27D4EB4Full;
+  uint64_t a = k1, b = k2, c = k1 ^ size, d = k2 + size;
+  const auto mix = [](uint64_t h, uint64_t v) {
+    h ^= v * k2;
+    h = (h << 31) | (h >> 33);
+    return h * k1;
+  };
+  size_t i = 0;
+  for (; i + 32 <= size; i += 32) {
+    uint64_t v[4];
+    std::memcpy(v, p + i, 32);
+    a = mix(a, v[0]), b = mix(b, v[1]), c = mix(c, v[2]), d = mix(d, v[3]);
+  }
+  uint64_t h = a ^ (b * 3) ^ (c * 5) ^ (d * 7);
+  for (; i < size; ++i) h = (h ^ p[i]) * 1099511628211ull;
+  h ^= h >> 33;
+  h *= k2;
+  h ^= h >> 29;
+  return h;
+}
+
 // DXGI -> Vulkan formats for render targets and textures.
 VkFormat vk_format(uint32_t dxgi) {
   switch (dxgi) {
@@ -669,7 +695,7 @@ public:
     std::vector<std::thread> pool;
     for (unsigned t = 0; t < std::max(1u, threads); ++t) pool.emplace_back(work);
     for (auto& t : pool) t.join();
-    save_pipeline_cache();
+    save_pipeline_cache(false);
     std::printf("%zu compute pipelines built, %zu failed, in %.0f s; pipeline cache saved\n", built.load(),
                 failed.load(), std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
     return failed ? 1 : 0;
@@ -677,7 +703,7 @@ public:
 
  private:
   // The pipeline cache to disk when pipelines were made since the last save.
-  void save_pipeline_cache() {
+  void save_pipeline_cache(bool background = true) {
     const uint64_t made = pipelines_created_.load();
     if (!pipeline_cache_ || made == pipelines_saved_.load()) return;
     pipelines_saved_ = made;
@@ -686,14 +712,22 @@ public:
     if (f.vkGetPipelineCacheData(core_.device(), pipeline_cache_, &size, nullptr) != VK_SUCCESS || !size) return;
     std::vector<char> blob(size);
     if (f.vkGetPipelineCacheData(core_.device(), pipeline_cache_, &size, blob.data()) != VK_SUCCESS) return;
-    const fs::path tmp = cache_dir_ / "pipelines.bin.tmp";
-    {
-      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-      out.write(blob.data(), static_cast<std::streamsize>(size));
-      if (!out) return;
-    }
-    std::error_code ec;
-    fs::rename(tmp, cache_dir_ / "pipelines.bin", ec);
+    // Written by a thread of its own: on a slow disk the write and rename
+    // held the submitting thread for most of a second.
+    static std::mutex writing;
+    auto write = [dir = cache_dir_, blob = std::move(blob), size] {
+      std::lock_guard lock(writing);
+      const fs::path tmp = dir / "pipelines.bin.tmp";
+      {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(blob.data(), static_cast<std::streamsize>(size));
+        if (!out) return;
+      }
+      std::error_code ec;
+      fs::rename(tmp, dir / "pipelines.bin", ec);
+    };
+    if (background) std::thread(std::move(write)).detach();
+    else write();
   }
 
   VkDeviceSize ring_alloc(VkDeviceSize size, VkDeviceSize align) {
@@ -971,7 +1005,7 @@ public:
                     m.height, format, r->gpu_va + k * l.slice_stride, one);
         return;
       }
-    const uint64_t hash = fnv1a(scratch_.data(), size);
+    const uint64_t hash = content_hash(scratch_.data(), size);
     static const int log_format = [] {
       const char* e = std::getenv("XBEM_LOG_UPLOADS");  // a DXGI format: log its texture uploads
       return e ? std::atoi(e) : -1;
@@ -1014,7 +1048,7 @@ public:
         off += n;
       }
     }
-    const uint64_t hash = fnv1a(scratch_.data(), scratch_.size());
+    const uint64_t hash = content_hash(scratch_.data(), scratch_.size());
     if (hash == g.content_hash) return;
     g.content_hash = hash;
     static const int log_format = [] {

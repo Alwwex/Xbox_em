@@ -852,20 +852,21 @@ void perform_list_writes(uint64_t count, uint64_t lists) {
   }
 }
 
-// Hands the commands of executed lists to the renderer.
+// Hands the commands of executed lists to the renderer, all lists of the
+// call in one submission (one per list cost a write scan of every watched
+// page and a wait for the GPU each; the renderer keeps its state across
+// lists either way, and submits early when the CPU needs GPU results).
 void render_lists(uint64_t count, uint64_t lists) {
+  std::vector<RecordedCommand> commands;
   for (uint64_t i = 0; i < count; ++i) {
     const uint64_t p = read_guest<uint64_t>(lists + i * 8);
     if (!is_probe_object(p)) continue;
     ListRecord* r = list_record_of(reinterpret_cast<ProbeObject*>(p));
     if (!r) continue;
-    std::vector<RecordedCommand> commands;
-    {
-      std::lock_guard lock(r->mutex);
-      commands = r->commands;
-    }
-    render_execute(commands);
+    std::lock_guard lock(r->mutex);
+    commands.insert(commands.end(), r->commands.begin(), r->commands.end());
   }
+  if (!commands.empty()) render_execute(commands);
 }
 
 void capture_marker(ProbeObject* queue, const char* what) {

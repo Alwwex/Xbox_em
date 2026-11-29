@@ -42,6 +42,10 @@ struct State {
   std::unordered_map<uint64_t, std::vector<uint64_t>> views;  // shared id -> 64 KiB pages mapping it
   std::unordered_set<uint64_t> watched;
   std::set<uint64_t> watched_vas;  // 64 KiB pages where watched ids are mapped
+  // watched_vas as contiguous runs [start, end), rebuilt after it changes
+  // (walking the set at every collect cost as much as a tenth of the frame).
+  std::vector<std::pair<uint64_t, uint64_t>> runs;
+  bool runs_stale = true;
   bool consumer = false;           // watch() was called: record changes
   std::vector<std::pair<uint64_t, uint64_t>> remapped;
   std::unordered_map<uint64_t, uint16_t> written;
@@ -195,6 +199,7 @@ void refresh_watched(State& s, uint64_t start, uint64_t end) {
     const uint64_t id = id_at(s, p);
     if (id && s.watched.count(id)) s.watched_vas.insert(p);
     else s.watched_vas.erase(p);
+    s.runs_stale = true;
   }
 }
 
@@ -278,6 +283,7 @@ void watch(uint64_t id) {
   if (!id || !s.watched.insert(id).second) return;
   auto arm = [&](uint64_t page) {
     s.watched_vas.insert(page);
+    s.runs_stale = true;
     if (s.tracking) scan_written(s, page, kPageSize, [](uint64_t, uint64_t) {});
   };
   if (id & kSharedId) {
@@ -296,8 +302,10 @@ void unwatch(uint64_t id) {
   if (id & kSharedId) {
     if (auto v = s.views.find(id); v != s.views.end())
       for (uint64_t page : v->second) s.watched_vas.erase(page);
+    s.runs_stale = true;
   } else {
     s.watched_vas.erase(id);
+    s.runs_stale = true;
   }
 }
 
@@ -309,10 +317,17 @@ void collect(Changes& out) {
   init_tracking(s);
   if (s.tracking) {
     // Contiguous runs of watched pages, one scan each.
-    for (auto it = s.watched_vas.begin(); it != s.watched_vas.end();) {
-      const uint64_t start = *it;
-      uint64_t end = start + kPageSize;
-      for (++it; it != s.watched_vas.end() && *it == end; ++it) end += kPageSize;
+    if (s.runs_stale) {
+      s.runs.clear();
+      for (auto it = s.watched_vas.begin(); it != s.watched_vas.end();) {
+        const uint64_t start = *it;
+        uint64_t end = start + kPageSize;
+        for (++it; it != s.watched_vas.end() && *it == end; ++it) end += kPageSize;
+        s.runs.emplace_back(start, end);
+      }
+      s.runs_stale = false;
+    }
+    for (const auto [start, end] : s.runs) {
       scan_written(s, start, end - start, [&](uint64_t a, uint64_t n) {
         for (uint64_t p = a & ~(kPageSize - 1); p < a + n; p += kPageSize) {
           const uint64_t id = id_at(s, p);
@@ -417,6 +432,7 @@ void reset_for_tests() {
   s.views.clear();
   s.watched.clear();
   s.watched_vas.clear();
+  s.runs_stale = true;
   s.consumer = false;
   s.remapped.clear();
   s.written.clear();
