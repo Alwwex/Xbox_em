@@ -1350,6 +1350,20 @@ void crash_handler(int sig, siginfo_t* info, void* ctx_raw) {
     }
   }
 
+  // The top of the stack as qwords: saved registers of the callers.
+  {
+    uint64_t q[4];
+    for (uint64_t at = rsp; at < rsp + 0x100; at += 32) {
+      if (!safe_read_syscall(at, q, sizeof q)) break;
+      if (at == rsp) write_str("Stack words (RSP..RSP+0x100):\n");
+      std::snprintf(line, sizeof line, "  +%03llx: %016llx %016llx %016llx %016llx\n",
+                    static_cast<unsigned long long>(at - rsp), static_cast<unsigned long long>(q[0]),
+                    static_cast<unsigned long long>(q[1]), static_cast<unsigned long long>(q[2]),
+                    static_cast<unsigned long long>(q[3]));
+      write_str(line);
+    }
+  }
+
   // A jump/call to a bad address (e.g. a NULL function pointer): show the
   // calling instruction, found through the return address at [rsp].
   {

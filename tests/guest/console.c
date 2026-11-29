@@ -1335,6 +1335,14 @@ typedef HRESULT (*CreateComputePsoFn)(void*, const void*, const void*, void**);
 typedef HRESULT (*CreateHeapFn)(void*, const void*, const void*, void**);
 typedef uint64_t (*HeapStartFn)(void*);
 
+/* Calls a probe slot with a pointer into its caller's frame (not its own). */
+__attribute__((noinline)) static HRESULT probe_out_from_child(void* device, void** parent_slot) {
+  typedef HRESULT (*ProbeOutFn)(void*, uint64_t, void**);
+  volatile uint64_t pad[4] = {1, 2, 3, 4}; /* a frame of its own */
+  HRESULT hr = ((ProbeOutFn)VT(device)[303])(device, pad[0], parent_slot);
+  return hr + (HRESULT)(pad[3] - 4);
+}
+
 static void test_headless_d3d12(void) {
   static const uint8_t iid[16] = {0x7d, 0x12};
   void* device = 0;
@@ -1376,6 +1384,10 @@ static void test_headless_d3d12(void) {
   typedef HRESULT (*ProbeOutFn)(void*, uint64_t, void**);
   void* probe_out = 0;
   CHECK(((ProbeOutFn)VT(device)[301])(device, 0, &probe_out) == 0 && probe_out && probe_out != device);
+  /* ...but not a zeroed slot outside the calling function's frame (there it
+   * may be a register the caller's caller saved). */
+  void* not_ours = 0;
+  CHECK(probe_out_from_child(device, &not_ours) == 0 && not_ours == 0);
   /* ...and a probe method reached with a foreign `this` is logged, not trusted. */
   static uint64_t foreign_this[8];
   CHECK(((AnyFn)VT(device)[302])(foreign_this, 1) == 0);

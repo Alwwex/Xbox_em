@@ -11,6 +11,7 @@
 #include "hle/discovery.h"
 #include "hle/hle_util.h"
 #include "platform/memory.h"
+#include "runtime/seh.h"
 
 namespace xbem::hle {
 namespace {
@@ -45,13 +46,16 @@ std::string hex_dump(uint64_t address, size_t length) {
   return out;
 }
 
-uint64_t probe_call(ProbeObject* self, int slot, const uint64_t* args, uint64_t ret, bool hand_out = true);
+uint64_t probe_call(ProbeObject* self, int slot, const uint64_t* args, uint64_t ret, bool hand_out = true,
+                    uint64_t ret_slot = 0);
 
 template <int Slot>
 uint64_t XBEM_GUEST_ABI probe_method(ProbeObject* self, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                      uint64_t a5, uint64_t a6) {
   const uint64_t args[6] = {a1, a2, a3, a4, a5, a6};
-  return probe_call(self, Slot, args, XBEM_RETURN_ADDRESS());
+  // Where the caller's return address is: the caller's frame starts above it.
+  const uint64_t ret_slot = reinterpret_cast<uint64_t>(__builtin_frame_address(0)) + 8;
+  return probe_call(self, Slot, args, XBEM_RETURN_ADDRESS(), true, ret_slot);
 }
 
 template <size_t... I>
@@ -108,9 +112,38 @@ bool zeroed_stack_out_pointer(uint64_t p) {
   return p >= lo && p + 8 <= hi && platform::safe_read(p, &value, 8) && value == 0;
 }
 
+// `p` is a local variable of the calling function: inside its frame (from
+// the return address up to its own return address, found with the caller's
+// unwind data) and not a slot where it saved a register of its caller. A
+// saved register that held 0 looks like a zeroed output variable; writing an
+// object there corrupted that register in a function further up (GTA VI
+// render jobs crashed on a loop counter that became a pointer).
+bool caller_local_variable(uint64_t ret_slot, uint64_t ret, uint64_t p) {
+  uint64_t at_slot = 0;
+  if (!ret_slot || !platform::safe_read(ret_slot, &at_slot, 8) || at_slot != ret || p < ret_slot + 8) return false;
+  uint64_t base = 0;
+  const seh::RuntimeFunction* f = seh::lookup_function_entry(ret, &base);
+  if (!f) return false;
+  uint8_t info[4];
+  if (!platform::safe_read(base + f->UnwindData, info, 4)) return false;
+  if (info[3] & 0x0F) return false;  // frame register: the frame cannot be measured from here
+  seh::Context ctx{};
+  ctx.Rip = ret;
+  ctx.Gpr[seh::kRsp] = ret_slot + 8;
+  seh::ContextPointers saved{};
+  void* handler_data = nullptr;
+  uint64_t frame = 0;
+  seh::virtual_unwind(seh::kUnwFlagNHandler, base, ret, f, &ctx, &handler_data, &frame, &saved);
+  if (p + 8 > ctx.Gpr[seh::kRsp] - 8) return false;  // above the caller's own return address
+  for (uint64_t* r : saved.Integer)
+    if (r == reinterpret_cast<uint64_t*>(p)) return false;
+  return true;
+}
+
 std::atomic<int> g_foreign_calls{0};
 
-uint64_t probe_call(ProbeObject* self, int slot, const uint64_t* args, uint64_t ret, bool hand_out) {
+uint64_t probe_call(ProbeObject* self, int slot, const uint64_t* args, uint64_t ret, bool hand_out,
+                    uint64_t ret_slot) {
   if (!self || self->magic != kProbeMagic) {
     // A probe vtable reached with a `this` that is not the object (e.g. an
     // interface pointer at an offset inside it): log, do not touch it.
@@ -159,7 +192,7 @@ uint64_t probe_call(ProbeObject* self, int slot, const uint64_t* args, uint64_t 
   if (created.empty() && hand_out) {
     for (int i = 3; i >= 0; --i) {
       if (!in_current_stack(args[i])) continue;
-      if (zeroed_stack_out_pointer(args[i])) {
+      if (zeroed_stack_out_pointer(args[i]) && caller_local_variable(ret_slot, ret, args[i])) {
         const std::string child = std::format("{}.m{}", self->name, slot);
         void* object = make_probe_object(child);
         if (platform::safe_write(args[i], &object, 8))
