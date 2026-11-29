@@ -134,6 +134,7 @@ bool Core::init(std::string& reason) {
   enable.features.geometryShader = f2.features.geometryShader;
   enable.features.independentBlend = f2.features.independentBlend;
   enable.features.shaderInt64 = f2.features.shaderInt64;
+  enable.features.pipelineStatisticsQuery = f2.features.pipelineStatisticsQuery;
   enable.features.fragmentStoresAndAtomics = f2.features.fragmentStoresAndAtomics;
   enable.features.vertexPipelineStoresAndAtomics = f2.features.vertexPipelineStoresAndAtomics;
   enable.features.shaderStorageImageWriteWithoutFormat = f2.features.shaderStorageImageWriteWithoutFormat;
@@ -250,7 +251,10 @@ Image Core::create_image(uint32_t width, uint32_t height, uint32_t depth, uint32
   vci.image = img.image;
   vci.viewType = volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
   vci.format = format;
-  vci.subresourceRange = {static_cast<VkImageAspectFlags>(is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT),
+  const bool has_stencil = format == VK_FORMAT_D32_SFLOAT_S8_UINT || format == VK_FORMAT_D24_UNORM_S8_UINT;
+  vci.subresourceRange = {static_cast<VkImageAspectFlags>(
+                              has_stencil ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
+                                          : is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT),
                           0, 1, 0, 1};
   fn_.vkCreateImageView(device_, &vci, nullptr, &img.view);
   if (!volume && !is_depth) {

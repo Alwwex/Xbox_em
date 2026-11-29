@@ -43,6 +43,10 @@ class GuestMemory {
   // Makes [va, va + size) readable on the GPU. False when (part of) it is
   // not tracked guest memory (the caller then copies it some other way).
   bool require(uint64_t va, uint64_t size);
+  // The device address of [va, va + size) when its copy is one contiguous
+  // run in the pool (after require; valid for this submission), else 0.
+  // For reads only: writes through it are not tracked.
+  VkDeviceAddress direct(uint64_t va, uint64_t size);
   // Before the submission runs: the GPU copies of [va, va + size) as they
   // are now (the ranges its dispatches write). Written-back parts of these
   // pages take only the 32-bit words the GPU changed, so guest writes made

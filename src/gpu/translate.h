@@ -110,6 +110,8 @@ struct ScalarRun {
   // it (0: not available) and the pc of the instruction being run.
   uint64_t code_address = 0;
   uint32_t pc = 0;
+  bool scc = false;  // (the current SCC, for src_scc operands)
+  bool resolving_written = false;  // the slot being resolved is written by the shader
   std::function<bool(uint64_t address, void* out, size_t size)> read;
   std::function<void(SlotKind kind, const uint32_t* words, uint32_t* out)> resolve;
   std::string error;

@@ -72,6 +72,8 @@ namespace xbem::gpu::vk {
   X(vkCreateQueryPool)                           \
   X(vkCmdResetQueryPool)                         \
   X(vkCmdWriteTimestamp)                         \
+  X(vkCmdBeginQuery)                             \
+  X(vkCmdEndQuery)                               \
   X(vkGetQueryPoolResults)                       \
   X(vkCmdPipelineBarrier)                        \
   X(vkCmdCopyBufferToImage)                      \
@@ -88,6 +90,7 @@ namespace xbem::gpu::vk {
   X(vkCmdBindIndexBuffer)                        \
   X(vkCmdSetViewport)                            \
   X(vkCmdSetScissor)                             \
+  X(vkCmdSetStencilReference)                    \
   X(vkCmdDraw)                                   \
   X(vkCmdDispatch)                               \
   X(vkCmdClearAttachments)                       \

@@ -3,6 +3,7 @@
 #include <array>
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -188,6 +189,82 @@ uint32_t branch_target(const DecodedInstruction& d) {
 
 bool scalar_step(const rdna2::Instruction& insn, ScalarRun& run, bool& scc, bool& stop);
 
+// GLSL fetch_format(address, format, in bounds): a typed buffer element.
+std::string fetch_format_glsl() {
+  return "uvec4 fetch_format(uint64_t a, uint f, bool inb) {\n"
+           "  uint bits = 0u, n = 0u, kind = 0u;\n"  // kind: 0 unorm 1 snorm 2 uint 3 sint 4 float
+           "  switch (f) {\n"
+           "    case 1u: bits = 8u; n = 1u; kind = 0u; break;   case 2u: bits = 8u; n = 1u; kind = 1u; break;\n"
+           "    case 5u: bits = 8u; n = 1u; kind = 2u; break;   case 6u: bits = 8u; n = 1u; kind = 3u; break;\n"
+           "    case 7u: bits = 16u; n = 1u; kind = 0u; break;  case 8u: bits = 16u; n = 1u; kind = 1u; break;\n"
+           "    case 11u: bits = 16u; n = 1u; kind = 2u; break; case 12u: bits = 16u; n = 1u; kind = 3u; break;\n"
+           "    case 13u: bits = 16u; n = 1u; kind = 4u; break;\n"
+           "    case 14u: bits = 8u; n = 2u; kind = 0u; break;  case 15u: bits = 8u; n = 2u; kind = 1u; break;\n"
+           "    case 18u: bits = 8u; n = 2u; kind = 2u; break;  case 19u: bits = 8u; n = 2u; kind = 3u; break;\n"
+           "    case 20u: bits = 32u; n = 1u; kind = 2u; break; case 21u: bits = 32u; n = 1u; kind = 3u; break;\n"
+           "    case 22u: bits = 32u; n = 1u; kind = 4u; break;\n"
+           "    case 23u: bits = 16u; n = 2u; kind = 0u; break; case 24u: bits = 16u; n = 2u; kind = 1u; break;\n"
+           "    case 27u: bits = 16u; n = 2u; kind = 2u; break; case 28u: bits = 16u; n = 2u; kind = 3u; break;\n"
+           "    case 29u: bits = 16u; n = 2u; kind = 4u; break;\n"
+           "    case 56u: bits = 8u; n = 4u; kind = 0u; break;  case 57u: bits = 8u; n = 4u; kind = 1u; break;\n"
+           "    case 60u: bits = 8u; n = 4u; kind = 2u; break;  case 61u: bits = 8u; n = 4u; kind = 3u; break;\n"
+           "    case 62u: bits = 32u; n = 2u; kind = 2u; break; case 63u: bits = 32u; n = 2u; kind = 3u; break;\n"
+           "    case 64u: bits = 32u; n = 2u; kind = 4u; break;\n"
+           "    case 65u: bits = 16u; n = 4u; kind = 0u; break; case 66u: bits = 16u; n = 4u; kind = 1u; break;\n"
+           "    case 69u: bits = 16u; n = 4u; kind = 2u; break; case 70u: bits = 16u; n = 4u; kind = 3u; break;\n"
+           "    case 71u: bits = 16u; n = 4u; kind = 4u; break;\n"
+           "    case 72u: bits = 32u; n = 3u; kind = 2u; break; case 73u: bits = 32u; n = 3u; kind = 3u; break;\n"
+           "    case 74u: bits = 32u; n = 3u; kind = 4u; break;\n"
+           "    case 75u: bits = 32u; n = 4u; kind = 2u; break; case 76u: bits = 32u; n = 4u; kind = 3u; break;\n"
+           "    case 77u: bits = 32u; n = 4u; kind = 4u; break;\n"
+           "    default: bits = 32u; n = 1u; kind = 2u; break;\n"
+           "  }\n"
+           "  bool ints = kind == 2u || kind == 3u;\n"
+           "  uvec4 r = uvec4(0u, 0u, 0u, ints ? 1u : 0x3f800000u);\n"
+           "  if (!inb) return r;\n"
+           // Packed: 2_10_10_10 (R10G10B10A2: unorm 50, snorm 51, uint 54,
+           // sint 55) and 10_11_11_FLOAT (36: R11G11B10F).
+           "  if (f == 50u || f == 51u || f == 54u || f == 55u) {\n"
+           "    uint w = ld32(a);\n"
+           "    uvec4 c = uvec4(w & 1023u, (w >> 10) & 1023u, (w >> 20) & 1023u, w >> 30);\n"
+           "    if (f == 54u) return c;\n"
+           "    if (f == 55u) return uvec4(ivec4(bitfieldExtract(int(w), 0, 10), bitfieldExtract(int(w), 10, 10), bitfieldExtract(int(w), 20, 10), int(w) >> 30));\n"
+           "    if (f == 50u) return floatBitsToUint(vec4(c) / vec4(1023.0, 1023.0, 1023.0, 3.0));\n"
+           "    ivec4 sv = ivec4(bitfieldExtract(int(w), 0, 10), bitfieldExtract(int(w), 10, 10), bitfieldExtract(int(w), 20, 10), int(w) >> 30);\n"
+           "    return floatBitsToUint(max(vec4(sv) / vec4(511.0, 511.0, 511.0, 1.0), vec4(-1.0)));\n"
+           "  }\n"
+           "  if (f == 36u) {\n"
+           "    uint w = ld32(a);\n"
+           "    uint e[3] = uint[3]((w >> 6) & 31u, (w >> 17) & 31u, (w >> 27) & 31u);\n"
+           "    uint m[3] = uint[3](w & 63u, (w >> 11) & 63u, (w >> 22) & 31u);\n"
+           "    uint bits_m[3] = uint[3](6u, 6u, 5u);\n"
+           "    for (int i = 0; i < 3; ++i) {\n"
+           "      float v = e[i] == 0u ? float(m[i]) / float(1u << bits_m[i]) * exp2(-14.0)\n"
+           "              : (1.0 + float(m[i]) / float(1u << bits_m[i])) * exp2(float(e[i]) - 15.0);\n"
+           "      r[i] = floatBitsToUint(v);\n"
+           "    }\n"
+           "    return r;\n"
+           "  }\n"
+           "  for (uint i = 0u; i < n; ++i) {\n"
+           "    uint raw;\n"
+           "    if (bits == 32u) raw = ld32(a + uint64_t(i * 4u));\n"
+           "    else { uint byte_at = i * bits / 8u; raw = bitfieldExtract(ld32(a + uint64_t(byte_at)), 0, int(bits)); }\n"
+           "    uint v;\n"
+           "    if (kind == 0u) v = floatBitsToUint(float(raw) / float((1u << bits) - 1u));\n"
+           "    else if (kind == 1u) v = floatBitsToUint(max(float(bitfieldExtract(int(raw), 0, int(bits))) / float((1u << (bits - 1u)) - 1u), -1.0));\n"
+           "    else if (kind == 2u) v = raw;\n"
+           "    else if (kind == 3u) v = uint(bitfieldExtract(int(raw), 0, int(bits)));\n"
+           "    else v = bits == 16u ? floatBitsToUint(unpackHalf2x16(raw).x) : raw;\n"
+           "    r[i] = v;\n"
+           "  }\n"
+           "  return r;\n"
+           "}\n";
+}
+
+// Per-lane mode: basic blocks a program may have (their reached-mask is
+// this many slot words).
+constexpr uint32_t kBlockWords = 8;
+
 class Translator {
  public:
   Translator(TranslatedShader& out, bool wave) : out_(out), wave_(wave) { out_.wave = wave; }
@@ -201,6 +278,15 @@ class Translator {
     for (uint32_t k = 0; k < insns.size(); ++k) {
       if (!is_branch(insns[k].insn)) continue;
       const uint32_t target = branch_target(insns[k]);
+      if (target <= insns[k].pc && waterfall(k, target)) {
+        // A waterfall loop (one pass per distinct value of a per-lane
+        // descriptor index: v_readfirstlane, the lanes with that value, the
+        // body, those lanes off with s_*_wrexec, again while lanes remain):
+        // per lane the body runs once with the lane's own value.
+        insns[k].insn.name = "s_nop";
+        insns[k].insn.format = Format::Sopp;
+        continue;
+      }
       if (target <= insns[k].pc) {
         index_ = k;
         return fail("loop (backward branch)");
@@ -215,36 +301,88 @@ class Translator {
       out_.program.block_of[k] = block;
     }
     blocks_ = block + 1;
-    if (blocks_ > 32) return fail("more than 32 basic blocks");
+    if (blocks_ > 32 * kBlockWords) return fail(std::format("more than {} basic blocks", 32 * kBlockWords));
     last_leader_pc_ = *leaders.rbegin();
     return true;
+  }
+
+  // Is the backward branch at instruction k (to pc `target`) the end of a
+  // waterfall loop? Its head reads a lane's value into an SGPR
+  // (v_readfirstlane_b32, after waits), and the instruction before the
+  // branch turns the handled lanes off (s_andn2_wrexec / s_andn1_wrexec).
+  bool waterfall(uint32_t k, uint32_t target) const {
+    const auto& insns = out_.program.instructions;
+    const std::string_view br = name_of(insns[k].insn);
+    if (br != "s_cbranch_scc1" && br != "s_cbranch_execnz") return false;
+    if (k == 0 || name_of(insns[k - 1].insn).find("_wrexec_") == std::string_view::npos) return false;
+    uint32_t t = 0;
+    while (t < k && insns[t].pc < target) ++t;
+    if (t >= k || insns[t].pc != target) return false;
+    for (uint32_t i = t; i < k && i < t + 4; ++i) {
+      const std::string_view n = name_of(insns[i].insn);
+      if (n == "v_readfirstlane_b32") return true;
+      if (n != "s_waitcnt" && n != "s_nop" && n != "s_waitcnt_vscnt" && n != "s_waitcnt_lgkmcnt") return false;
+    }
+    return false;
+  }
+
+  // Wave64 or wave32: the dispatch's wave size is not in the state the
+  // title gives; a program that treats EXEC as 64 bits (s_*_b64 on exec,
+  // exec_hi) was built for wave64.
+  void detect_wave64() {
+    const auto& insns = out_.program.instructions;
+    for (const DecodedInstruction& d : insns) {
+      const rdna2::Instruction& i = d.insn;
+      const std::string_view n = name_of(i);
+      const uint32_t w0 = i.words[0];
+      if (i.format == Format::Sop1 || i.format == Format::Sop2) {
+        const uint32_t dst = (w0 >> 16) & 0x7f, a = w0 & 0xff, b = (w0 >> 8) & 0xff;
+        const bool b64 = n.ends_with("_b64");
+        if ((b64 && (dst == kExecLo || a == kExecLo || (i.format == Format::Sop2 && b == kExecLo))) || dst == kExecHi ||
+            a == kExecHi || (i.format == Format::Sop2 && b == kExecHi))
+          wave64_ = true;
+      }
+      if (i.format == Format::Vop3 && (n == "v_mbcnt_hi_u32_b32") && ((i.words[1] & 0x1ff) == kExecHi)) wave64_ = true;
+    }
   }
 
   bool run() {
     body_.reserve(8192);
     if (wave_) return run_wave();
+    // (wave64_ itself names wave-mode VGPR arrays)
+    detect_wave64();
+    pairs64_ = wave64_;
+    wave64_ = false;
     if (!split_blocks()) return false;
     uint32_t mask_slot = 0, open_block = ~0u;
     if (blocks_ > 1) {
       index_ = 0;
-      mask_slot = add_slot(SlotKind::Blocks, 0, 1);
+      mask_slot = add_slot(SlotKind::Blocks, 0, (blocks_ + 31) / 32);
     }
     for (uint32_t k = 0; k < out_.program.instructions.size(); ++k) {
       index_ = k;
       const rdna2::Instruction& insn = out_.program.instructions[k].insn;
       if (blocks_ > 1 && out_.program.block_of[k] != open_block) {
+        close_guard();
         if (open_block != ~0u) line("}");
         open_block = out_.program.block_of[k];
-        line(std::format("if ((D({}) & {:#x}u) != 0u) {{", mask_slot, 1u << open_block));
+        line(std::format("if ((D({}) & {:#x}u) != 0u) {{", mask_slot + open_block / 32, 1u << (open_block % 32)));
       }
       if (is_scalar(insn.format)) {
         if (name_of(insn) == "s_endpgm") {
           if (out_.program.instructions[k].pc >= last_leader_pc_) break;
           continue;  // later blocks are reached by branches
         }
+        const size_t at = body_.size();
         if (!scalar_on_gpu(insn)) return false;
+        // (scalar code runs whatever exec is)
+        if (guard_open_ && body_.size() > at) body_.insert(at, "  }\n"), guard_open_ = false;
         continue;  // runs on the CPU (unless it reads an SGPR only the GPU knows)
       }
+      // Vector instructions run only in lanes exec has on (once the program
+      // has changed exec - `ex`, this lane's bit as a mask).
+      const size_t mark = body_.size();
+      unguarded_ = false;
       if (name_of(insn) == "v_readfirstlane_b32") {
         // The value of the first active lane into an SGPR: the SGPR becomes a
         // GPU-side variable (each lane uses its own value - the title's uses
@@ -253,11 +391,19 @@ class Translator {
         std::string a;
         if (dst >= 106 || !src(insn.words[0] & 0x1ff, insn, a)) return fail("v_readfirstlane_b32 operands");
         dyn_[dst] = true;
+        mask_[dst] = false;
         line(std::format("sd{} = {};", dst, a));
-        continue;
+      } else if (!emit(insn)) {
+        return false;
       }
-      if (!emit(insn)) return false;
+      // (consecutive guarded instructions share one `if`)
+      if (body_.size() > mark) {
+        const bool guard = exec_written_ && !unguarded_;
+        if (guard && !guard_open_) body_.insert(mark, "  if (ex != 0u) {\n"), guard_open_ = true;
+        else if (!guard && guard_open_) body_.insert(mark, "  }\n"), guard_open_ = false;
+      }
     }
+    close_guard();
     if (open_block != ~0u) line("}");
     finish();
     return true;
@@ -278,22 +424,7 @@ class Translator {
   // their addresses to be known on the CPU (see known_sgprs()).
   bool run_wave() {
     auto& insns = out_.program.instructions;
-    // Wave64 or wave32: the dispatch's wave size is not in the state the
-    // title gives; a program that treats EXEC as 64 bits (s_*_b64 on exec,
-    // exec_hi) was built for wave64.
-    for (const DecodedInstruction& d : insns) {
-      const rdna2::Instruction& i = d.insn;
-      const std::string_view n = name_of(i);
-      const uint32_t w0 = i.words[0];
-      if (i.format == Format::Sop1 || i.format == Format::Sop2) {
-        const uint32_t dst = (w0 >> 16) & 0x7f, a = w0 & 0xff, b = (w0 >> 8) & 0xff;
-        const bool b64 = n.ends_with("_b64");
-        if ((b64 && (dst == kExecLo || a == kExecLo || (i.format == Format::Sop2 && b == kExecLo))) || dst == kExecHi ||
-            a == kExecHi || (i.format == Format::Sop2 && b == kExecHi))
-          wave64_ = true;
-      }
-      if (i.format == Format::Vop3 && (n == "v_mbcnt_hi_u32_b32") && ((i.words[1] & 0x1ff) == kExecHi)) wave64_ = true;
-    }
+    detect_wave64();
     out_.compute.wave64 = wave64_;
     if (!known_sgprs()) return false;
     std::map<uint32_t, uint32_t> block_at;  // pc -> block
@@ -1297,74 +1428,7 @@ class Translator {
     if (uses_fetch_format_)
       // gfx10 buffer formats: (bits per component, components, kind) - unorm,
       // snorm, uint, sint, float; out-of-range reads give (0, 0, 0, 1).
-      g += "uvec4 fetch_format(uint64_t a, uint f, bool inb) {\n"
-           "  uint bits = 0u, n = 0u, kind = 0u;\n"  // kind: 0 unorm 1 snorm 2 uint 3 sint 4 float
-           "  switch (f) {\n"
-           "    case 1u: bits = 8u; n = 1u; kind = 0u; break;   case 2u: bits = 8u; n = 1u; kind = 1u; break;\n"
-           "    case 5u: bits = 8u; n = 1u; kind = 2u; break;   case 6u: bits = 8u; n = 1u; kind = 3u; break;\n"
-           "    case 7u: bits = 16u; n = 1u; kind = 0u; break;  case 8u: bits = 16u; n = 1u; kind = 1u; break;\n"
-           "    case 11u: bits = 16u; n = 1u; kind = 2u; break; case 12u: bits = 16u; n = 1u; kind = 3u; break;\n"
-           "    case 13u: bits = 16u; n = 1u; kind = 4u; break;\n"
-           "    case 14u: bits = 8u; n = 2u; kind = 0u; break;  case 15u: bits = 8u; n = 2u; kind = 1u; break;\n"
-           "    case 18u: bits = 8u; n = 2u; kind = 2u; break;  case 19u: bits = 8u; n = 2u; kind = 3u; break;\n"
-           "    case 20u: bits = 32u; n = 1u; kind = 2u; break; case 21u: bits = 32u; n = 1u; kind = 3u; break;\n"
-           "    case 22u: bits = 32u; n = 1u; kind = 4u; break;\n"
-           "    case 23u: bits = 16u; n = 2u; kind = 0u; break; case 24u: bits = 16u; n = 2u; kind = 1u; break;\n"
-           "    case 27u: bits = 16u; n = 2u; kind = 2u; break; case 28u: bits = 16u; n = 2u; kind = 3u; break;\n"
-           "    case 29u: bits = 16u; n = 2u; kind = 4u; break;\n"
-           "    case 56u: bits = 8u; n = 4u; kind = 0u; break;  case 57u: bits = 8u; n = 4u; kind = 1u; break;\n"
-           "    case 60u: bits = 8u; n = 4u; kind = 2u; break;  case 61u: bits = 8u; n = 4u; kind = 3u; break;\n"
-           "    case 62u: bits = 32u; n = 2u; kind = 2u; break; case 63u: bits = 32u; n = 2u; kind = 3u; break;\n"
-           "    case 64u: bits = 32u; n = 2u; kind = 4u; break;\n"
-           "    case 65u: bits = 16u; n = 4u; kind = 0u; break; case 66u: bits = 16u; n = 4u; kind = 1u; break;\n"
-           "    case 69u: bits = 16u; n = 4u; kind = 2u; break; case 70u: bits = 16u; n = 4u; kind = 3u; break;\n"
-           "    case 71u: bits = 16u; n = 4u; kind = 4u; break;\n"
-           "    case 72u: bits = 32u; n = 3u; kind = 2u; break; case 73u: bits = 32u; n = 3u; kind = 3u; break;\n"
-           "    case 74u: bits = 32u; n = 3u; kind = 4u; break;\n"
-           "    case 75u: bits = 32u; n = 4u; kind = 2u; break; case 76u: bits = 32u; n = 4u; kind = 3u; break;\n"
-           "    case 77u: bits = 32u; n = 4u; kind = 4u; break;\n"
-           "    default: bits = 32u; n = 1u; kind = 2u; break;\n"
-           "  }\n"
-           "  bool ints = kind == 2u || kind == 3u;\n"
-           "  uvec4 r = uvec4(0u, 0u, 0u, ints ? 1u : 0x3f800000u);\n"
-           "  if (!inb) return r;\n"
-           // Packed: 2_10_10_10 (R10G10B10A2: unorm 50, snorm 51, uint 54,
-           // sint 55) and 10_11_11_FLOAT (36: R11G11B10F).
-           "  if (f == 50u || f == 51u || f == 54u || f == 55u) {\n"
-           "    uint w = ld32(a);\n"
-           "    uvec4 c = uvec4(w & 1023u, (w >> 10) & 1023u, (w >> 20) & 1023u, w >> 30);\n"
-           "    if (f == 54u) return c;\n"
-           "    if (f == 55u) return uvec4(ivec4(bitfieldExtract(int(w), 0, 10), bitfieldExtract(int(w), 10, 10), bitfieldExtract(int(w), 20, 10), int(w) >> 30));\n"
-           "    if (f == 50u) return floatBitsToUint(vec4(c) / vec4(1023.0, 1023.0, 1023.0, 3.0));\n"
-           "    ivec4 sv = ivec4(bitfieldExtract(int(w), 0, 10), bitfieldExtract(int(w), 10, 10), bitfieldExtract(int(w), 20, 10), int(w) >> 30);\n"
-           "    return floatBitsToUint(max(vec4(sv) / vec4(511.0, 511.0, 511.0, 1.0), vec4(-1.0)));\n"
-           "  }\n"
-           "  if (f == 36u) {\n"
-           "    uint w = ld32(a);\n"
-           "    uint e[3] = uint[3]((w >> 6) & 31u, (w >> 17) & 31u, (w >> 27) & 31u);\n"
-           "    uint m[3] = uint[3](w & 63u, (w >> 11) & 63u, (w >> 22) & 31u);\n"
-           "    uint bits_m[3] = uint[3](6u, 6u, 5u);\n"
-           "    for (int i = 0; i < 3; ++i) {\n"
-           "      float v = e[i] == 0u ? float(m[i]) / float(1u << bits_m[i]) * exp2(-14.0)\n"
-           "              : (1.0 + float(m[i]) / float(1u << bits_m[i])) * exp2(float(e[i]) - 15.0);\n"
-           "      r[i] = floatBitsToUint(v);\n"
-           "    }\n"
-           "    return r;\n"
-           "  }\n"
-           "  for (uint i = 0u; i < n; ++i) {\n"
-           "    uint raw;\n"
-           "    if (bits == 32u) raw = ld32(a + uint64_t(i * 4u));\n"
-           "    else { uint byte_at = i * bits / 8u; raw = bitfieldExtract(ld32(a + uint64_t(byte_at)), 0, int(bits)); }\n"
-           "    uint v;\n"
-           "    if (kind == 0u) v = floatBitsToUint(float(raw) / float((1u << bits) - 1u));\n"
-           "    else if (kind == 1u) v = floatBitsToUint(max(float(bitfieldExtract(int(raw), 0, int(bits))) / float((1u << (bits - 1u)) - 1u), -1.0));\n"
-           "    else if (kind == 2u) v = raw;\n"
-           "    else if (kind == 3u) v = uint(bitfieldExtract(int(raw), 0, int(bits)));\n"
-           "    else v = bits == 16u ? floatBitsToUint(unpackHalf2x16(raw).x) : raw;\n"
-           "    r[i] = v;\n"
-           "  }\n"
-           "  return r;\n"
-           "}\n";
+      g += fetch_format_glsl();
     if (lds_words_) {
       const uint32_t words = std::min<uint32_t>(std::max<uint32_t>(c.lds_bytes / 4, 1024), 8192);
       uint32_t pow2 = 1;
@@ -1498,6 +1562,23 @@ class Translator {
     return std::format("lane_in({}, {})", lo, hi);
   }
   // Wave mode: SGPRs are shader variables (every lane computes the same value).
+  // Per-lane mode: does [first, first + n) hold an SGPR only the shader
+  // knows (a descriptor built from one is used on the GPU, like wave mode's
+  // gpu_desc_)?
+  bool gpu_words(uint32_t first, uint32_t n) const {
+    if (wave_) return false;
+    for (uint32_t k = first; k < first + n && k < 106; ++k)
+      if (dyn_[k]) return true;
+    return false;
+  }
+  // An SGPR's value in GLSL: wave mode's variable; per-lane, the GPU-side
+  // variable or the value the CPU captured at this instruction.
+  std::string sval(uint32_t n) {
+    if (wave_) return sreg(n);
+    if (n < 106 && dyn_[n]) return std::format("sd{}", n);
+    return std::format("D({}u)", add_slot(SlotKind::Sgpr, n, 1));
+  }
+
   std::string sreg(uint32_t n) {
     if (n >= 106) {
       if (n == kVccLo) return "vcc_lo";
@@ -1539,8 +1620,8 @@ class Translator {
     if (s == kVccLo) return e = "(vcc ? 1u : 0u)", true;
     if (s < 106 && dyn_[s]) return e = std::format("sd{}", s), true;
     if (is_sgpr_operand(s) && s != kNull) {
-      // A scalar value: captured per draw (exec reads come out as all lanes).
-      if (s == kExecLo || s == kExecHi) return e = "0xffffffffu", true;
+      // exec: this lane's bit as a mask (all ones until the program changes it).
+      if (s == kExecLo || s == kExecHi) return uses_ex_ = true, e = "ex", true;
       e = std::format("D({})", add_slot(SlotKind::Sgpr, s, 1));
       return true;
     }
@@ -1603,7 +1684,6 @@ class Translator {
       v.src[k] = kSdwaSrc0 + k;
     }
     if (insn.format == Format::Vopc) {
-      if (v.sdst != kVccLo && !wave_) return fail("SDWA compare into an SGPR pair");
       return emit_valu_op(insn, v);
     }
     if (v.dst_sel == 6) return emit_valu_op(insn, v);
@@ -1671,7 +1751,7 @@ class Translator {
     if (n == "v_add_nc_u32" || n == "v_add_u32") return u2("{} + {}");
     if (n == "v_sub_nc_u32") return u2("{} - {}");
     if (n == "v_subrev_nc_u32") return u2("{1} - {0}");
-    if (n == "v_swap_b32" && wave_) {
+    if (n == "v_swap_b32") {
       if (!src(v.src[0], insn, a)) return false;
       line(std::format("{{ uint t = {}; {} = {}; {} = t; }}", vreg(v.dst), vreg(v.dst), a, a));
       return true;
@@ -2057,7 +2137,7 @@ class Translator {
       return true;
     }
     // compares into vcc (wave mode: also into an SGPR pair, and v_cmpx into exec)
-    if (starts(n, "v_cmp_") || (wave_ && starts(n, "v_cmpx_"))) {
+    if (starts(n, "v_cmp_") || starts(n, "v_cmpx_")) {
       const bool to_exec = starts(n, "v_cmpx_");
       static const std::pair<std::string_view, const char*> kOps[] = {
           {"eq", "=="}, {"lg", "!="}, {"neq", "!="}, {"ne", "!="}, {"lt", "<"},
@@ -2074,8 +2154,11 @@ class Translator {
       // Per-lane mode, a compare into an SGPR (pair): a GPU-side SGPR that
       // holds all ones or zero in each lane - what this lane's bit of the
       // mask would be - for s_and/s_or of masks and v_cndmask.
-      const uint32_t lane_mask_dst = !wave_ && compare_dst(insn, v) != kVccLo ? compare_dst(insn, v) : kNull;
-      if (lane_mask_dst != kNull && (to_exec || lane_mask_dst >= 105)) return fail("compare into an SGPR pair");
+      // A compare into exec (VOP3 v_cmp_* exec_lo, ...) is v_cmpx here.
+      const bool into_exec = !wave_ && (to_exec || compare_dst(insn, v) == kExecLo);
+      const uint32_t lane_mask_dst =
+          !wave_ && !into_exec && compare_dst(insn, v) != kVccLo ? compare_dst(insn, v) : kNull;
+      if (lane_mask_dst != kNull && lane_mask_dst >= 105) return fail("compare into an SGPR pair");
       if (op == "f" || op == "t" || op == "tru") {
         a = b = "0u";
         cmp = op == "f" ? "!=" : "==";
@@ -2123,12 +2206,26 @@ class Translator {
       else if (op == "neq" && type == "f32") e = std::format("!({} == {})", a, b);
       else if (unordered) e = std::format("!({} {} {})", a, std::string_view(cmp) == ">=" ? "<" : std::string_view(cmp) == ">" ? "<=" : std::string_view(cmp) == "<=" ? ">" : ">=", b);
       if (!wave_) {
-        if (lane_mask_dst != kNull) {
-          line(std::format("sd{0} = ({1}) ? 0xffffffffu : 0u; sd{2} = sd{0};", lane_mask_dst, e, lane_mask_dst + 1));
-          dyn_[lane_mask_dst] = dyn_[lane_mask_dst + 1] = true;
+        // Lanes exec has off compare as false (their bits are cleared);
+        // v_cmpx turns this lane off when false.
+        unguarded_ = true;
+        if (into_exec) {
+          line(std::format("ex = ({}) ? ex : 0u;", e));
+          exec_written_ = uses_ex_ = true;
           return true;
         }
-        line(std::format("vcc = {};", e));
+        const std::string on = exec_written_ ? std::format("ex != 0u && ({})", e) : e;
+        if (lane_mask_dst != kNull) {
+          // (wave64: the SGPR pair, both halves alike)
+          line(std::format("sd{} = ({}) ? 0xffffffffu : 0u;", lane_mask_dst, on));
+          dyn_[lane_mask_dst] = mask_[lane_mask_dst] = true;
+          if (pairs64_) {
+            line(std::format("sd{} = sd{};", lane_mask_dst + 1, lane_mask_dst));
+            dyn_[lane_mask_dst + 1] = mask_[lane_mask_dst + 1] = true;
+          }
+          return true;
+        }
+        line(std::format("vcc = {};", on));
         return true;
       }
       line(std::format("cmpv = {};", e));
@@ -2177,12 +2274,13 @@ class Translator {
     const uint32_t offset = w0 & 0xfff, offen = (w0 >> 12) & 1, idxen = (w0 >> 13) & 1;
     const uint32_t vaddr = w1 & 0xff, srsrc = ((w1 >> 16) & 0x1f) * 4, soffset = (w1 >> 24) & 0xff;
     std::string lo, hi, stride, records;
-    if (gpu_desc_.count(index_)) {
-      lo = sreg(srsrc);
-      hi = std::format("({} & 0xffffu)", sreg(srsrc + 1));
-      stride = std::format("(({} >> 16) & 0x3fffu)", sreg(srsrc + 1));
-      records = sreg(srsrc + 2);
-      dword3 = sreg(srsrc + 3);
+    if (gpu_desc_.count(index_) || gpu_words(srsrc, 4)) {
+      lo = sval(srsrc);
+      const std::string w1v = sval(srsrc + 1);
+      hi = std::format("({} & 0xffffu)", w1v);
+      stride = std::format("(({} >> 16) & 0x3fffu)", w1v);
+      records = sval(srsrc + 2);
+      dword3 = sval(srsrc + 3);
     } else {
       const uint32_t base = add_slot(SlotKind::Buffer, srsrc, 5);
       const std::string_view n = name_of(insn);
@@ -2207,7 +2305,7 @@ class Translator {
   bool emit_mubuf(const rdna2::Instruction& insn) {
     const std::string_view n = name_of(insn);
     if (wave_ && (starts(n, "buffer_store") || starts(n, "buffer_atomic"))) return emit_mubuf_write(insn);
-    if (wave_ && starts(n, "buffer_load_format_") && !starts(n, "buffer_load_format_d16")) {
+    if (starts(n, "buffer_load_format_") && !starts(n, "buffer_load_format_d16")) {
       // Typed load: the data format is the descriptor's (dword 3 bits 12-18).
       const int comps = n.ends_with("_xyzw") ? 4 : n.ends_with("_xyz") ? 3 : n.ends_with("_xy") ? 2 : 1;
       const uint32_t vdata = (insn.words[1] >> 8) & 0xff;
@@ -2231,8 +2329,18 @@ class Translator {
     if (!buffer_address(insn, slot, addr, bound)) return false;
     line("{");
     line(std::format("  uint64_t a = {}; bool inb = {};", addr, bound));
-    for (int k = 0; k < words; ++k)
-      line(std::format("  {} = inb ? ld32(a + {}ul) : 0u;", vreg(vdata + k), k * 4));
+    if (words == 1) {
+      line(std::format("  {} = inb ? ld32(a) : 0u;", vreg(vdata)));
+    } else {
+      // One address translation when the dwords are in one 64 KiB page.
+      line(std::format("  if (inb && (uint(a) & 3u) == 0u && (uint(a) & 0xffffu) + {}u <= 0x10000u) {{ Words pw = Words(gpa(a));",
+                       words * 4));
+      for (int k = 0; k < words; ++k) line(std::format("    {} = pw.w[{}];", vreg(vdata + k), k));
+      line("  } else {");
+      for (int k = 0; k < words; ++k)
+        line(std::format("    {} = inb ? ld32(a + {}ul) : 0u;", vreg(vdata + k), k * 4));
+      line("  }");
+    }
     line("}");
     return true;
   }
@@ -2380,10 +2488,10 @@ class Translator {
   // An image's Texture / Image slot words as a uvec4 expression: the
   // CPU-resolved slot, or (gpu_desc_) a lookup of the descriptor in the SGPRs.
   std::string image_words(SlotKind kind, uint32_t srsrc) {
-    if (gpu_desc_.count(index_)) {
+    if (gpu_desc_.count(index_) || gpu_words(srsrc, 8)) {
       const std::string v = std::format("dq{}", temp_++);
       std::string w[8];
-      for (int k = 0; k < 8; ++k) w[k] = sreg(srsrc + k);
+      for (int k = 0; k < 8; ++k) w[k] = sval(srsrc + k);
       line(std::format("uvec4 {} = desc_lookup({}u, uvec4({}, {}, {}, {}), uvec4({}, {}, {}, {}));", v,
                        kind == SlotKind::Texture ? mem::kDescTexture : mem::kDescImage, w[0], w[1], w[2], w[3], w[4],
                        w[5], w[6], w[7]));
@@ -2456,7 +2564,7 @@ class Translator {
         : dim == 2 ? std::format("textures_3d[nonuniformEXT({}.w)]", tex)
                    : std::format("textures_a[nonuniformEXT({}.z)]", tex);
     const auto sampler_index = [&]() {
-      if (gpu_samp_.count(index_)) return std::format("sampler_of({}, {})", sreg(ssamp), sreg(ssamp + 2));
+      if (gpu_samp_.count(index_) || gpu_words(ssamp, 4)) return std::format("sampler_of({}, {})", sval(ssamp), sval(ssamp + 2));
       return std::format("D({}u)", add_slot(SlotKind::Sampler, ssamp, 1));
     };
     const int coords = dim == 1 ? 2 : 3;
@@ -2523,7 +2631,7 @@ class Translator {
         // filter (point = nearest of the four). Compare function: S# dword 0
         // bits 12-14, result = reference OP texel.
         std::string w0;
-        if (gpu_samp_.count(index_)) w0 = sreg(ssamp);
+        if (gpu_samp_.count(index_) || gpu_words(ssamp, 4)) w0 = sval(ssamp);
         else if (!src(ssamp, insn, w0)) return false;
         line(std::format("  vec4 g = cmp_depth(uintBitsToFloat({}), textureGather({}, uv, 0), ({} >> 12) & 7u);", ref,
                          sampler, w0));
@@ -2613,7 +2721,7 @@ class Translator {
       if (target < 8) {
         out_.color_targets |= 1u << target;
         write(std::format("c_{}", target));
-        if (wave_) line("exported = true;");
+        if (wave_ || exec_written_) line("exported = true;");
       } else if (target == 8 || target == 9) {
         // mrtz / null: depth is not exported yet
       } else {
@@ -2653,20 +2761,58 @@ class Translator {
       case Format::Sopk: dst = (w0 >> 16) & 0x7f; srcs[0] = dst; count = n == "s_movk_i32" ? 0 : 1; break;
       case Format::Smem: {
         const uint32_t base = (w0 & 0x3f) << 1;
-        if (base < 106 && (dyn_[base] || dyn_[base + 1])) return fail("memory load from a GPU-side address");
-        const uint32_t offset_sgpr = insn.words[1] >> 25;
-        if (offset_sgpr < 106 && dyn_[offset_sgpr] && ((w0 >> 14) & 1)) return fail("memory load at a GPU-side offset");
+        const uint32_t offset_sgpr = insn.words[1] >> 25;  // (kNull: none)
         dst = (w0 >> 6) & 0x7f;
         const uint32_t n_dwords = n.find("x16") != std::string_view::npos ? 16 : n.find("x8") != std::string_view::npos ? 8
                                   : n.find("x4") != std::string_view::npos ? 4 : n.find("x2") != std::string_view::npos ? 2 : 1;
+        const bool buffer = starts(n, "s_buffer_load");
+        const bool gpu = gpu_words(base, buffer ? 4 : 2) || (offset_sgpr < 106 && dyn_[offset_sgpr]);
+        if (gpu && (starts(n, "s_load_dword") || buffer)) {
+          // The address or offset is only known in the shader (a waterfall
+          // loop's descriptor index): the load runs there.
+          std::string so = "0u";
+          if (offset_sgpr != kNull && !src(offset_sgpr, insn, so)) return false;
+          const uint32_t imm = insn.words[1] & 0x1fffff;
+          const std::string lo = sval(base), hi = buffer ? std::format("({} & 0xffffu)", sval(base + 1)) : sval(base + 1);
+          line(std::format("{{ uint off = ({} + {:#x}u) & ~3u; uint64_t a = packUint2x32(uvec2({}, {})) + uint64_t(off);", so,
+                           imm, lo, hi));
+          const std::string records = buffer ? sval(base + 2) : std::string();
+          // One translation when the dwords are in one 64 KiB page (and the
+          // address is aligned); else each through ld32.
+          line(std::format("  bool one = (uint(a) & 0xffffu) + {}u <= 0x10000u && (uint(a) & 3u) == 0u; Words pw = Words(gpa(a));",
+                           n_dwords * 4));
+          for (uint32_t k = 0; k < n_dwords && dst + k < 106; ++k) {
+            const std::string v = std::format("(one ? pw.w[{0}] : ld32(a + {1}ul))", k, k * 4);
+            line(buffer ? std::format("  sd{} = off + {}u < {} ? {} : 0u;", dst + k, k * 4 + 3, records, v)
+                        : std::format("  sd{} = {};", dst + k, v));
+          }
+          line("}");
+          for (uint32_t k = dst; k < dst + n_dwords && k < 106; ++k) dyn_[k] = true, mask_[k] = false;
+          return true;
+        }
+        if (gpu) return fail("memory load from a GPU-side address");
         for (uint32_t k = dst; k < dst + n_dwords && k < 106; ++k) dyn_[k] = false;
         return true;
       }
       default: return true;  // SOPC/SOPP: scc and control flow stay on the CPU
     }
+    // Lane masks: exec (`ex`), vcc and the SGPRs that hold masks (saved
+    // exec, compares into SGPRs) - evaluated in the shader.
+    {
+      const auto is_mask = [&](uint32_t r) {
+        return r == kExecLo || r == kExecHi || r == kVccLo || r == kVccHi || (r < 106 && dyn_[r] && mask_[r]);
+      };
+      const bool exec_op = n.find("_saveexec_") != std::string_view::npos || n.find("_wrexec_") != std::string_view::npos;
+      bool masks = exec_op || dst == kExecLo || dst == kExecHi;
+      for (int k = 0; k < count; ++k)
+        if (is_mask(srcs[k])) masks = true;
+      if (masks && insn.format != Format::Sopk) return scalar_mask_op(insn, n, dst, srcs, count, exec_op);
+    }
     bool reads_dyn = false;
     for (int k = 0; k < count; ++k)
       if (srcs[k] < 106 && dyn_[srcs[k]]) reads_dyn = true;
+    if (dst < 106) mask_[dst] = false;
+    if (dst + 1 < 106 && n.ends_with("_b64")) mask_[dst + 1] = false;
     if (dst >= 106) return reads_dyn ? fail("GPU-side value into a special register") : true;
     const bool wide = n.ends_with("_b64");
     if (!reads_dyn) {
@@ -2732,6 +2878,80 @@ class Translator {
     return true;
   }
 
+  // A scalar operation on lane masks (per-lane mode): each source as this
+  // lane's bit, all ones or zero (both halves of a 64-bit mask alike).
+  bool scalar_mask_op(const rdna2::Instruction& insn, std::string_view n, uint32_t dst, const uint32_t* srcs,
+                      int count, bool exec_op) {
+    const bool wide = n.ends_with("_b64");
+    const auto mask = [&](uint32_t r, std::string& e) {
+      if (r == kExecLo || r == kExecHi) return uses_ex_ = true, e = "ex", true;
+      if (r == kVccLo || r == kVccHi) return e = "(vcc ? 0xffffffffu : 0u)", true;
+      if (r == 128) return e = "0u", true;
+      if (r == 193) return e = "0xffffffffu", true;
+      if (r < 106 && dyn_[r]) return e = std::format("sd{}", r), true;
+      std::string v;
+      if (!src(r, insn, v)) return false;
+      e = std::format("({} != 0u ? 0xffffffffu : 0u)", v);  // a CPU-known mask: all lanes or none
+      return true;
+    };
+    std::string a, b;
+    if (!mask(srcs[0], a) || (count > 1 && !mask(srcs[1], b))) return fail("lane mask operand");
+    std::string e;
+    if (exec_op) {
+      const std::string_view op = n.substr(2, n.find('_', 2) - 2);
+      if (op == "and") e = std::format("{} & ex", a);
+      else if (op == "or") e = std::format("{} | ex", a);
+      else if (op == "xor") e = std::format("{} ^ ex", a);
+      else if (op == "andn1") e = std::format("~{} & ex", a);
+      else if (op == "andn2") e = std::format("{} & ~ex", a);
+      else if (op == "orn1") e = std::format("~{} | ex", a);
+      else if (op == "orn2") e = std::format("{} | ~ex", a);
+      else if (op == "nand") e = std::format("~({} & ex)", a);
+      else if (op == "nor") e = std::format("~({} | ex)", a);
+      else if (op == "xnor") e = std::format("~({} ^ ex)", a);
+      else return fail("exec operation");
+      const bool wr = n.find("_wrexec_") != std::string_view::npos;
+      std::string save;
+      if (dst < 106) {
+        save = std::format(" sd{} = {};", dst, wr ? "ex" : "o");
+        dyn_[dst] = mask_[dst] = true;
+        if (wide && dst + 1 < 106) save += std::format(" sd{} = sd{};", dst + 1, dst), dyn_[dst + 1] = mask_[dst + 1] = true;
+      }
+      line(std::format("{{ uint o = ex; ex = {};{} }}", e, save));
+      exec_written_ = uses_ex_ = true;
+      return true;
+    }
+    if (n == "s_mov_b32" || n == "s_mov_b64" || n == "s_wqm_b32" || n == "s_wqm_b64") e = a;
+    else if (n == "s_not_b32" || n == "s_not_b64") e = std::format("~{}", a);
+    else if (n == "s_and_b32" || n == "s_and_b64") e = std::format("{} & {}", a, b);
+    else if (n == "s_or_b32" || n == "s_or_b64") e = std::format("{} | {}", a, b);
+    else if (n == "s_xor_b32" || n == "s_xor_b64") e = std::format("{} ^ {}", a, b);
+    else if (n == "s_andn2_b32" || n == "s_andn2_b64") e = std::format("{} & ~{}", a, b);
+    else if (n == "s_orn2_b32" || n == "s_orn2_b64") e = std::format("{} | ~{}", a, b);
+    else if (n == "s_nand_b32" || n == "s_nand_b64") e = std::format("~({} & {})", a, b);
+    else if (n == "s_nor_b32" || n == "s_nor_b64") e = std::format("~({} | {})", a, b);
+    else if (n == "s_xnor_b32" || n == "s_xnor_b64") e = std::format("~({} ^ {})", a, b);
+    else return fail("scalar operation on a lane mask");
+    if (dst == kExecLo) {
+      line(std::format("ex = {};", e));
+      exec_written_ = uses_ex_ = true;
+      return true;
+    }
+    if (dst == kExecHi) return true;  // (the lane's bit is kept in exec_lo's copy)
+    if (dst == kVccLo || dst == kVccHi) {
+      if (dst == kVccLo) line(std::format("vcc = ({}) != 0u;", e));
+      return true;
+    }
+    if (dst >= 106) return fail("lane mask into a special register");
+    line(std::format("sd{} = {};", dst, e));
+    dyn_[dst] = mask_[dst] = true;
+    if (wide && dst + 1 < 106) {
+      line(std::format("sd{} = sd{};", dst + 1, dst));
+      dyn_[dst + 1] = mask_[dst + 1] = true;
+    }
+    return true;
+  }
+
   void finish() {
     std::string g = "#version 460\n"
                     "#extension GL_EXT_buffer_reference : require\n"
@@ -2754,6 +2974,7 @@ class Translator {
                     "}\n";
     g.replace(g.find("%CMP%"), 5, kCmpDepth);
     g.replace(g.find("%MEM%"), 5, mem::glsl_helpers(false));
+    if (uses_fetch_format_) g += fetch_format_glsl();
     // Push constants: the vertex stage's per-draw words at offset 0, the pixel stage's at 8, the
     // guest memory table at 16.
     const size_t push = g.find("%PUSH%");
@@ -2770,6 +2991,9 @@ class Translator {
         if (out_.color_targets & (1u << k)) g += std::format("layout(location = {}) out vec4 c_{};\n", k, k);
     }
     g += "void main() {\n  bool vcc = false;\n";
+    if (uses_ex_ || exec_written_) g += "  uint ex = 0xffffffffu;\n";
+    const bool kills = exec_written_ && out_.stage == ShaderStage::Pixel && out_.color_targets != 0;
+    if (kills) g += "  bool exported = false;\n";
     const uint32_t vgprs = std::max<uint32_t>(max_vgpr_, 4);
     for (uint32_t k = 0; k < vgprs; ++k) g += std::format("  uint v{} = 0u;\n", k);
     for (uint32_t k = 0; k < 106; ++k)
@@ -2788,6 +3012,8 @@ class Translator {
       if (vgprs > 2) g += "  v2 = uint(gl_FragCoord.x) | (uint(gl_FragCoord.y) << 16);\n";
     }
     g += body_;
+    // Pixels whose lane exported no colour were killed (v_cmpx / exec).
+    if (kills) g += "  if (!exported) discard;\n";
     if (out_.stage == ShaderStage::Vertex) g += "  gl_Position = vec4(pos.x, -pos.y, pos.z, pos.w);\n";
     g += "}\n";
     out_.glsl = std::move(g);
@@ -2800,6 +3026,16 @@ class Translator {
   bool wrote_position_ = false;
   std::set<uint32_t> flat_inputs_;
   std::array<bool, 106> dyn_{};
+  std::array<bool, 106> mask_{};  // per-lane mode: a GPU-side SGPR holding a lane mask (all ones / zero)
+  bool exec_written_ = false;     // per-lane mode: the program has changed exec (vector code is guarded)
+  bool pairs64_ = false;          // per-lane mode: a wave64 program (lane masks are SGPR pairs)
+  bool uses_ex_ = false;
+  bool unguarded_ = false;        // the instruction just emitted handles exec itself
+  bool guard_open_ = false;       // an `if (ex != 0u) {` is open
+  void close_guard() {
+    if (guard_open_) line("}");
+    guard_open_ = false;
+  }
   const bool wave_;
   uint32_t max_sgpr_ = 0;
   std::vector<std::string> post_;  // wave mode: statements after the active-lane guard (ballots)
@@ -2821,6 +3057,7 @@ uint32_t sop_src(ScalarRun& run, uint32_t s, const rdna2::Instruction& insn, boo
   if (s < 128) return run.sgpr[s];
   if (s == kLiteral) return insn.literal;
   if (inline_constant(s, c)) return c;
+  if (s == 253) return run.scc ? 1u : 0u;  // src_scc
   ok = false;
   run.error = std::format("scalar operand {}", s);
   return 0;
@@ -2838,6 +3075,7 @@ uint64_t sop_src64(ScalarRun& run, uint32_t s, const rdna2::Instruction& insn, b
 
 bool scalar_step(const rdna2::Instruction& insn, ScalarRun& run, bool& scc, bool& stop) {
   const std::string_view n = name_of(insn);
+  run.scc = scc;
   const uint32_t w0 = insn.words[0], w1 = insn.words[1];
   bool ok = true;
   auto& s = run.sgpr;
@@ -2846,7 +3084,8 @@ bool scalar_step(const rdna2::Instruction& insn, ScalarRun& run, bool& scc, bool
       if (n == "s_endpgm") stop = true;
       else if (n == "s_waitcnt" || n == "s_clause" || n == "s_setprio" || n == "s_inst_prefetch" || n == "s_nop" ||
                n == "s_waitcnt_depctr" || n == "s_sendmsg" || n == "s_barrier" || n == "s_ttracedata" ||
-               n == "s_icache_inv" || n == "s_sleep" || n == "s_code_end")
+               n == "s_icache_inv" || n == "s_sleep" || n == "s_code_end" || n == "s_round_mode" ||
+               n == "s_denorm_mode")
         ;
       else return run.error = std::format("{} (branches are not supported yet)", n), false;
       return true;
@@ -2860,6 +3099,15 @@ bool scalar_step(const rdna2::Instruction& insn, ScalarRun& run, bool& scc, bool
         return true;
       }
       if (n == "s_mov_b32") s[dst] = sop_src(run, s0, insn, ok);
+      else if (n == "s_wqm_b32") {
+        // Each quad with a lane on becomes all on.
+        const uint32_t v = sop_src(run, s0, insn, ok);
+        uint32_t r = 0;
+        for (int q = 0; q < 32; q += 4)
+          if ((v >> q) & 0xfu) r |= 0xfu << q;
+        s[dst] = r;
+        scc = r != 0;
+      }
       else if (n == "s_mov_b64" || n == "s_wqm_b64") {
         const uint64_t v = sop_src64(run, s0, insn, ok);
         s[dst] = static_cast<uint32_t>(v);
@@ -2869,10 +3117,20 @@ bool scalar_step(const rdna2::Instruction& insn, ScalarRun& run, bool& scc, bool
         uint32_t v = sop_src(run, s0, insn, ok), r = 0;
         for (int k = 0; k < 32; ++k) r |= ((v >> k) & 1u) << (31 - k);
         s[dst] = r;
-      } else if (n == "s_and_saveexec_b64") {
-        // all lanes: exec stays all ones
-        s[dst] = s[kExecLo];
-        s[dst + 1] = s[kExecHi];
+      } else if (n == "s_not_b64") {
+        const uint64_t v = ~sop_src64(run, s0, insn, ok);
+        s[dst] = static_cast<uint32_t>(v);
+        s[dst + 1] = static_cast<uint32_t>(v >> 32);
+        scc = v != 0;
+      } else if (n == "s_flbit_i32_b32") {
+        const uint32_t v = sop_src(run, s0, insn, ok);
+        s[dst] = v ? static_cast<uint32_t>(std::countl_zero(v)) : 0xffffffffu;
+      } else if (n.find("_saveexec_") != std::string_view::npos || n.find("_wrexec_") != std::string_view::npos) {
+        // Lane masks are the shader's (per-lane exec); here exec stays all
+        // lanes and the saved value is all lanes too.
+        s[dst] = 0xffffffffu;
+        if (n.ends_with("_b64")) s[dst + 1] = 0xffffffffu;
+        scc = true;
       } else return run.error = std::string(n), false;
       return ok;
     }
@@ -2895,8 +3153,16 @@ bool scalar_step(const rdna2::Instruction& insn, ScalarRun& run, bool& scc, bool
         else if (n == "s_or_b64") r = a | b;
         else if (n == "s_xor_b64") r = a ^ b;
         else if (n == "s_andn2_b64") r = a & ~b;
-        else if (n == "s_cselect_b64") r = scc ? a : b;
-        else return run.error = std::string(n), false;
+        else if (n == "s_orn2_b64") r = a | ~b;
+        else if (n == "s_nand_b64") r = ~(a & b);
+        else if (n == "s_nor_b64") r = ~(a | b);
+        else if (n == "s_xnor_b64") r = ~(a ^ b);
+        else if (n == "s_cselect_b64" || n == "s_bfm_b64") {
+          r = n == "s_cselect_b64" ? (scc ? a : b) : ((a & 63) ? (uint64_t{1} << (a & 63)) - 1 : 0) << (b & 63);
+          s[dst] = static_cast<uint32_t>(r);
+          s[dst + 1] = static_cast<uint32_t>(r >> 32);
+          return ok;  // (scc unchanged)
+        } else return run.error = std::string(n), false;
         s[dst] = static_cast<uint32_t>(r);
         s[dst + 1] = static_cast<uint32_t>(r >> 32);
         scc = r != 0;
@@ -3073,9 +3339,24 @@ TranslatedShader translate_any(const uint8_t* code, size_t size, ShaderStage sta
   }
   note_targets(0);
   const bool compute_stage = stage == ShaderStage::Compute;
+  // (the per-lane translation rewrites waterfall loops in its copy)
+  const Program pristine = compute_stage ? Program{} : out.program;
   {
     Translator t(out, compute_stage);
     out.ok = t.run();
+  }
+  if (out.ok && !compute_stage && !out.wave) {
+    // The scalar part must run on the CPU at each draw: a dry run (memory
+    // reads as zeros) finds the instructions it cannot take.
+    ScalarRun dry;
+    dry.code_address = 0x10000;
+    dry.read = [](uint64_t, void* o, size_t n) { return std::memset(o, 0, n), true; };
+    dry.resolve = [](SlotKind, const uint32_t*, uint32_t*) {};
+    std::vector<uint32_t> words(out.slot_words);
+    if (!run_scalar(out, dry, words)) {
+      out.ok = false;
+      out.error = std::format("unsupported : scalar run: {}", dry.error);
+    }
   }
   // A vertex/pixel shader the per-lane translation cannot take: wave
   // semantics as for compute (one invocation per lane, wave32 or wave64 with
@@ -3088,7 +3369,7 @@ TranslatedShader translate_any(const uint8_t* code, size_t size, ShaderStage sta
     TranslatedShader w;
     w.stage = stage;
     w.tag = out.tag;
-    w.program = out.program;
+    w.program = pristine;
     w.compute.user_sgprs = 32;
     w.compute.tgid[0] = w.compute.tgid[1] = w.compute.tgid[2] = false;
     w.compute.tidig_comps = 0;
@@ -3138,7 +3419,10 @@ bool run_scalar(const TranslatedShader& shader, ScalarRun& run, std::vector<uint
       while (next_slot < order.size() && shader.slots[order[next_slot]].instruction == k) {
         const Slot& slot = shader.slots[order[next_slot++]];
         if (slot.kind == SlotKind::Sgpr) words[slot.offset] = run.sgpr[slot.sgpr];
-        else if (slot.kind != SlotKind::Blocks) run.resolve(slot.kind, &run.sgpr[slot.sgpr], &words[slot.offset]);
+        else if (slot.kind != SlotKind::Blocks) {
+          run.resolving_written = slot.written;
+          run.resolve(slot.kind, &run.sgpr[slot.sgpr], &words[slot.offset]);
+        }
       }
       if (k == insns.size()) break;
       const rdna2::Instruction& insn = insns[k].insn;
@@ -3158,18 +3442,27 @@ bool run_scalar(const TranslatedShader& shader, ScalarRun& run, std::vector<uint
   std::vector<uint32_t> first(insns.size() + 1, static_cast<uint32_t>(shader.slots.size()));
   for (uint32_t i = static_cast<uint32_t>(shader.slots.size()); i-- > 0;) first[shader.slots[i].instruction] = i;
   for (uint32_t k = static_cast<uint32_t>(insns.size()); k-- > 0;) first[k] = std::min(first[k], first[k + 1]);
-  uint32_t visited = 0;
+  // Blocks reached, a bit each (words of 32 from the Blocks slot).
+  std::vector<uint32_t> visited(shader.program.block_of.empty()
+                                    ? 1
+                                    : (*std::max_element(shader.program.block_of.begin(), shader.program.block_of.end()) + 32) / 32);
   int64_t mask_offset = -1;
   for (const Slot& slot : shader.slots)
     if (slot.kind == SlotKind::Blocks) mask_offset = slot.offset;
   for (uint32_t k = 0, steps = 0; k < insns.size() && !stop && steps < 100000; ++steps) {
-    if (k < shader.program.block_of.size()) visited |= 1u << shader.program.block_of[k];
+    if (k < shader.program.block_of.size()) {
+      const uint32_t b = shader.program.block_of[k];
+      visited[b / 32] |= 1u << (b % 32);
+    }
     // Values the vector instruction at k reads, as they are before it runs.
     for (uint32_t i = first[k]; i < shader.slots.size() && shader.slots[i].instruction == k; ++i) {
       const Slot& slot = shader.slots[i];
       if (slot.kind == SlotKind::Blocks) continue;
       if (slot.kind == SlotKind::Sgpr) words[slot.offset] = run.sgpr[slot.sgpr];
-      else run.resolve(slot.kind, &run.sgpr[slot.sgpr], &words[slot.offset]);
+      else {
+        run.resolving_written = slot.written;
+        run.resolve(slot.kind, &run.sgpr[slot.sgpr], &words[slot.offset]);
+      }
     }
     const rdna2::Instruction& insn = insns[k].insn;
     if (is_branch(insn)) {
@@ -3199,9 +3492,13 @@ bool run_scalar(const TranslatedShader& shader, ScalarRun& run, std::vector<uint
       run.error = std::format("+{:#x}: {}", insns[k].pc, run.error);
       return false;
     }
+    // (exec is evaluated per lane in the shader: all lanes here)
+    run.sgpr[kExecLo] = run.sgpr[kExecHi] = 0xffffffffu;
     ++k;
   }
-  if (mask_offset >= 0) words[static_cast<size_t>(mask_offset)] = visited;
+  if (mask_offset >= 0)
+    for (size_t i = 0; i < visited.size() && static_cast<size_t>(mask_offset) + i < words.size(); ++i)
+      words[static_cast<size_t>(mask_offset) + i] = visited[i];
   return true;
 }
 

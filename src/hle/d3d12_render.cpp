@@ -138,6 +138,11 @@ VkFormat vk_format(uint32_t dxgi) {
 struct ShaderEntry {
   gpu::TranslatedShader shader;
   VkShaderModule module = VK_NULL_HANDLE;
+  // Pixel shaders: the module with early depth/stencil tests (the guest-memory
+  // helpers' atomics would otherwise make the tests run after the shader, for
+  // every covered pixel). The same as `module` when the shader cannot
+  // discard; with discard, for pipelines that write neither depth nor stencil.
+  VkShaderModule early_module = VK_NULL_HANDLE;
   std::string error;
   // The program itself on the GPU (compute): s_getpc_b64 points into it, for
   // the constant tables that follow the code.
@@ -603,6 +608,19 @@ class Renderer {
   }
   static constexpr uint32_t kQueries = 16384;
   VkQueryPool query_pool_ = VK_NULL_HANDLE;
+  // Development: XBEM_PS_STATS=<hash> counts the vertex and fragment shader
+  // invocations of that pixel shader's draws (with XBEM_GPU_PROFILE).
+  static constexpr uint32_t kStatQueries = 512;
+  VkQueryPool stats_pool_ = VK_NULL_HANDLE;
+  uint32_t stat_queries_ = 0;
+  uint64_t stat_draws_ = 0, stat_vs_ = 0, stat_fs_ = 0;
+  static uint64_t stats_ps() {
+    static const uint64_t h = [] {
+      const char* e = std::getenv("XBEM_PS_STATS");
+      return e ? std::strtoull(e, nullptr, 16) : 0ull;
+    }();
+    return h;
+  }
   uint32_t queries_ = 0;
   std::vector<uint64_t> query_keys_;
   struct GpuCost {
@@ -626,6 +644,16 @@ class Renderer {
     f.vkCmdResetQueryPool(cmd_, query_pool_, 0, kQueries);
     f.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_, 0);
     queries_ = 1;
+    stat_queries_ = 0;
+    if (stats_ps() && !stats_pool_) {
+      VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+      qi.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+      qi.queryCount = kStatQueries;
+      qi.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+                              VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+      if (f.vkCreateQueryPool(core_.device(), &qi, nullptr, &stats_pool_) != VK_SUCCESS) stats_pool_ = VK_NULL_HANDLE;
+    }
+    if (stats_pool_) f.vkCmdResetQueryPool(cmd_, stats_pool_, 0, kStatQueries);
   }
   template <typename Describe>
   void gpu_mark(uint64_t key, Describe&& describe) {
@@ -641,6 +669,13 @@ class Renderer {
     if (core_.fn().vkGetQueryPoolResults(core_.device(), query_pool_, 0, queries_, ts.size() * 8, ts.data(), 8,
                                          VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
       return;
+    if (stat_queries_) {
+      std::vector<uint64_t> st(stat_queries_ * 2);
+      if (core_.fn().vkGetQueryPoolResults(core_.device(), stats_pool_, 0, stat_queries_, st.size() * 8, st.data(), 16,
+                                           VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+        for (uint32_t i = 0; i < stat_queries_; ++i) stat_vs_ += st[i * 2], stat_fs_ += st[i * 2 + 1], ++stat_draws_;
+      stat_queries_ = 0;
+    }
     const double ms_per_tick = core_.timestamp_period() / 1e6;
     for (uint32_t i = 1; i < queries_; ++i) {
       GpuCost& c = gpu_costs_[query_keys_[i - 1]];
@@ -660,6 +695,10 @@ class Renderer {
       text += std::format("\n  {:7.1f} ms {:5.1f}% {:6} runs  {}", v[i]->ms, 100.0 * v[i]->ms / std::max(total, 1e-9),
                           v[i]->count, v[i]->what);
     XBEM_INFO("gpu", "{}", text);
+    if (stat_draws_)
+      XBEM_INFO("gpu", "ps {:016x}: {} draws, {:.0f}k vertex and {:.0f}k fragment invocations a draw", stats_ps(),
+                stat_draws_, stat_vs_ / 1e3 / stat_draws_, stat_fs_ / 1e3 / stat_draws_);
+    stat_draws_ = stat_vs_ = stat_fs_ = 0;
     gpu_costs_.clear();
   }
 
@@ -1335,8 +1374,48 @@ public:
         std::lock_guard lock(tags_mutex_);  // (the loop guard reports wave-mode vertex/pixel shaders too)
         shader_tags_[raw->shader.tag] = hash;
       }
-      if (!raw->shader.ok) raw->error = raw->shader.error;
-      else raw->module = compile(raw->shader.glsl, stage == gpu::ShaderStage::Vertex ? "vert" : "frag", raw->error);
+      // Development: XBEM_TRIVIAL_PS=<hash> makes that pixel shader return at
+      // once (the draw's cost without its shading).
+      static const uint64_t trivial_ps = [] {
+        const char* e = std::getenv("XBEM_TRIVIAL_PS");
+        return e ? std::strtoull(e, nullptr, 16) : 0ull;
+      }();
+      if (raw->shader.ok && stage == gpu::ShaderStage::Pixel && hash == trivial_ps) {
+        const size_t at = raw->shader.glsl.find("void main() {\n");
+        // XBEM_PS_EXPERIMENT=notex / nomem: without texture sampling / memory reads instead.
+        const char* ex = std::getenv("XBEM_PS_EXPERIMENT");
+        const std::string mode = ex ? ex : "";
+        std::string defs;
+        if (mode == "notex") defs = "#define textureLod(s, uv, l) vec4(0.5)\n#define texture(s, uv) vec4(0.5)\n";
+        if (mode == "nomem")
+          defs = "#define ld32(a) 0u\n#define gpa(a) (pc.data)\n#define desc_lookup(k, a, b) uvec4(1u)\n"
+                 "#define fetch_format(a, f, i) uvec4(0u)\n";
+        if (at != std::string::npos) {
+          if (!defs.empty()) raw->shader.glsl.insert(at, defs);
+          else raw->shader.glsl.insert(at + 14, "  if (gl_FragCoord.x >= 0.0) return;\n");
+        }
+      }
+      static const bool early_tests = [] {
+        const char* e = std::getenv("XBEM_EARLY_TESTS");
+        return !e || *e != '0';
+      }();
+      if (!raw->shader.ok) {
+        raw->error = raw->shader.error;
+      } else if (stage == gpu::ShaderStage::Pixel && early_tests) {
+        // (no shader exports depth: gl_FragDepth is never written)
+        std::string early = raw->shader.glsl;
+        const size_t nl = early.find('\n');
+        early.insert(nl == std::string::npos ? early.size() : nl + 1, "layout(early_fragment_tests) in;\n");
+        if (raw->shader.glsl.find("discard;") == std::string::npos) {
+          raw->module = raw->early_module = compile(early, "frag", raw->error);
+        } else {
+          raw->module = compile(raw->shader.glsl, "frag", raw->error);
+          std::string ignored;
+          if (raw->module) raw->early_module = compile(early, "frag", ignored);
+        }
+      } else {
+        raw->module = compile(raw->shader.glsl, stage == gpu::ShaderStage::Vertex ? "vert" : "frag", raw->error);
+      }
       note_glsl_size(hash, raw->shader.glsl.size());
       // The GLSL (megabytes for large wave-mode programs) is not needed any more.
       std::string().swap(raw->shader.glsl);
@@ -1462,7 +1541,25 @@ public:
     // Depth: DB_DEPTH_CONTROL from the console state when a depth target is bound.
     const VkFormat depth_format = state_.depth ? state_.depth->image.format : VK_FORMAT_UNDEFINED;
     const uint32_t depth_control = state_.depth && p.has_registers ? p.db_depth_control & 0x77u : 0;
-    format_key = format_key * 1000003u + static_cast<uint64_t>(depth_format) * 131u + depth_control;
+    // Face culling: PA_SU_SC_MODE_CNTL (not for rectangle lists). The console
+    // maps NDC to the screen with a negative Y scale; the vertex shaders
+    // negate Y and the Vulkan viewport scales positively, so positions on the
+    // framebuffer are the console's and FACE means what VkFrontFace does (as
+    // RADV programs it: 0 counter-clockwise, 1 clockwise). XBEM_CULL=0 turns
+    // culling off, =flip uses the other winding.
+    static const int cull_env = [] {
+      const char* e = std::getenv("XBEM_CULL");
+      return !e ? 1 : std::string_view(e) == "0" ? 0 : std::string_view(e) == "flip" ? 2 : 1;
+    }();
+    const uint32_t cull = cull_env && !rect && p.has_registers ? p.pa_su_sc_mode_cntl & 7u : 0u;
+    // Stencil: when the depth target has a stencil aspect and the state enables it.
+    const bool stencil_key = state_.depth && p.has_registers && (p.db_depth_control & 1u) &&
+                             (depth_aspects(depth_format) & VK_IMAGE_ASPECT_STENCIL_BIT);
+    format_key = format_key * 1000003u + static_cast<uint64_t>(depth_format) * 131u + depth_control + (uint64_t{cull} << 40);
+    if (stencil_key)
+      format_key = format_key * 1000003u + (uint64_t{p.db_depth_control & 0x7007f1u} << 32) +
+                   (p.db_stencil_control & 0xffffffu) * 7919u + uint64_t{p.db_stencil_refmask & 0xffff00u} * 31u +
+                   (p.db_stencil_refmask_bf & 0xffff00u);
     const PipelineKey key{p.vs_hash, p.ps_hash, fnv1a(blend, sizeof(uint32_t) * 10 * slots), format_key, mode};
     if (auto it = pipelines_.find(key); it != pipelines_.end()) {
       const int st = it->second->state.load(std::memory_order_acquire);
@@ -1485,9 +1582,14 @@ public:
                          gs, "main", nullptr};
     }
     // (Depth-only pipelines have no pixel shader.)
+    // Early depth/stencil tests unless a discarding shader's pipeline writes
+    // depth or stencil (those must stay after the shader).
+    const bool writes_ds = ((depth_control >> 2) & 1) ||
+                           (stencil_key && (((p.db_stencil_refmask >> 16) & 0xff) || ((p.db_stencil_refmask_bf >> 16) & 0xff)));
     if (ps)
       stages[count++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
-                         ps->module, "main", nullptr};
+                         ps->early_module && (!writes_ds || ps->early_module == ps->module) ? ps->early_module : ps->module,
+                         "main", nullptr};
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = mode == 2 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -1495,7 +1597,8 @@ public:
     vp.viewportCount = vp.scissorCount = 1;
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.polygonMode = VK_POLYGON_MODE_FILL;
-    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.cullMode = static_cast<VkCullModeFlags>(cull & 3u);  // (FRONT_BIT 1, BACK_BIT 2 - the register's order)
+    rs.frontFace = (((cull >> 2) & 1u) != 0) == (cull_env == 2) ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -1505,6 +1608,33 @@ public:
     ds.depthTestEnable = (depth_control >> 1) & 1;
     ds.depthWriteEnable = (depth_control >> 2) & 1;
     ds.depthCompareOp = static_cast<VkCompareOp>((depth_control >> 4) & 7);
+    if (stencil_key) {
+      // DB_DEPTH_CONTROL: STENCIL_ENABLE bit 0, BACKFACE_ENABLE 7,
+      // STENCILFUNC bits 8-10, STENCILFUNC_BF 20-22 (VkCompareOp's order).
+      // DB_STENCIL_CONTROL: fail, z-pass, z-fail ops (4 bits each), then
+      // the back-face ones. DB_STENCILREFMASK: test value, mask, write
+      // mask, op value - the reference comes from OMSetStencilRef.
+      static const VkStencilOp kStencilOps[16] = {
+          VK_STENCIL_OP_KEEP, VK_STENCIL_OP_ZERO, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE,
+          VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_INCREMENT_AND_CLAMP, VK_STENCIL_OP_DECREMENT_AND_CLAMP,
+          VK_STENCIL_OP_INVERT, VK_STENCIL_OP_INCREMENT_AND_WRAP, VK_STENCIL_OP_DECREMENT_AND_WRAP, VK_STENCIL_OP_KEEP,
+          VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP};
+      const uint32_t dc = p.db_depth_control, sc = p.db_stencil_control;
+      const bool back = (dc >> 7) & 1;
+      const auto face = [&](uint32_t func, uint32_t ops, uint32_t refmask) {
+        VkStencilOpState st{};
+        st.compareOp = static_cast<VkCompareOp>(func & 7);
+        st.failOp = kStencilOps[ops & 15];
+        st.passOp = kStencilOps[(ops >> 4) & 15];
+        st.depthFailOp = kStencilOps[(ops >> 8) & 15];
+        st.compareMask = (refmask >> 8) & 0xff;
+        st.writeMask = (refmask >> 16) & 0xff;
+        return st;
+      };
+      ds.stencilTestEnable = VK_TRUE;
+      ds.front = face(dc >> 8, sc, p.db_stencil_refmask);
+      ds.back = back ? face(dc >> 20, sc >> 12, p.db_stencil_refmask_bf) : ds.front;
+    }
     static const VkBlendFactor kFactors[] = {
         VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_COLOR,
         VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
@@ -1531,14 +1661,15 @@ public:
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = slots;
     cb.pAttachments = att;
-    const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dy.dynamicStateCount = 2;
+    dy.dynamicStateCount = 3;
     dy.pDynamicStates = dyn;
     VkPipelineRenderingCreateInfoKHR ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
     ri.colorAttachmentCount = slots;
     ri.pColorAttachmentFormats = formats;
     ri.depthAttachmentFormat = depth_format;
+    if (depth_aspects(depth_format) & VK_IMAGE_ASPECT_STENCIL_BIT) ri.stencilAttachmentFormat = depth_format;
     auto entry = std::make_shared<PendingPipeline>();
     pipelines_[key] = entry;
     // Everything the create info points at, copied for the worker.
@@ -1553,7 +1684,7 @@ public:
       VkPipelineDepthStencilStateCreateInfo ds;
       VkPipelineColorBlendAttachmentState att[8];
       VkPipelineColorBlendStateCreateInfo cb;
-      VkDynamicState dyn[2];
+      VkDynamicState dyn[3];
       VkPipelineDynamicStateCreateInfo dy;
       VkFormat formats[8];
       VkPipelineRenderingCreateInfoKHR ri;
@@ -1639,6 +1770,7 @@ public:
     VkViewport viewport{};
     VkRect2D scissor{};
     bool has_scissor = false;
+    uint32_t stencil_ref = 0;
     GpuImage* target = nullptr;      // the first bound render target
     GpuImage* targets[8] = {};       // OMSetRenderTargets' slots
     uint32_t target_count = 0;
@@ -1810,8 +1942,8 @@ public:
   }
 
   // The depth image of a depth-stencil resource (D32/D24S8/D32S8/D16 and
-  // their typeless forms), created on first use. Depth only (D32_SFLOAT):
-  // the stencil test is not emulated yet.
+  // their typeless forms), created on first use: D32_SFLOAT, with S8 when
+  // the resource has stencil.
   GpuImage* depth_of(ResourceState* r) {
     if (!r) return nullptr;
     if (auto it = depth_images_.find(r); it != depth_images_.end()) {
@@ -1826,18 +1958,28 @@ public:
     std::memcpy(&format, r->desc + 32, 4);
     const bool depth_format = format == 40 || format == 39 || format == 45 || format == 44 || format == 20 ||
                               format == 19 || format == 55 || format == 53;
+    // Formats with stencil (D24S8, D32S8 and their typeless forms) get a
+    // stencil aspect (XBEM_STENCIL=0: depth only).
+    static const bool stencil_on = [] {
+      const char* e = std::getenv("XBEM_STENCIL");
+      return !e || *e != '0';
+    }();
+    const bool with_stencil = stencil_on && (format == 45 || format == 44 || format == 20 || format == 19) &&
+                              core_.format_supported(VK_FORMAT_D32_SFLOAT_S8_UINT,
+                                                     VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    const VkFormat vk_format = with_stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
     std::unique_ptr<GpuImage> g;
     if (dimension == 3 && depth_format && width && height && width <= 16384 && height <= 16384) {
       g = std::make_unique<GpuImage>();
-      g->image = core_.create_image(static_cast<uint32_t>(width), height, VK_FORMAT_D32_SFLOAT,
+      g->image = core_.create_image(static_cast<uint32_t>(width), height, vk_format,
                                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                         VK_IMAGE_USAGE_SAMPLED_BIT);
       if (!g->image.image) {
         g.reset();
       } else {
-        transition(g->image.image, VK_IMAGE_ASPECT_DEPTH_BIT);
+        transition(g->image.image, depth_aspects(vk_format));
         g->last_used = presents_;
-        g->bytes = static_cast<uint64_t>(width) * height * 4;
+        g->bytes = static_cast<uint64_t>(width) * height * (with_stencil ? 5 : 4);
         image_bytes_ += g->bytes;
       }
     } else {
@@ -1867,6 +2009,7 @@ public:
     const auto u32 = [&](int i) { return static_cast<uint32_t>(a[i]); };
     switch (c.slot) {
       case 20: state_.topology = u32(0); break;
+      case 24: state_.stencil_ref = u32(0) & 0xffu; break;  // OMSetStencilRef
       case 21:
         if (c.blob.size() >= 24) {
           float v[6];
@@ -2006,16 +2149,21 @@ public:
         break;
       }
       case 51: {
-        // ClearDepthStencilView(dsv, flags, depth bits, stencil): flag 1 depth.
-        if (c.blob.size() < kDescriptorSize || !(u32(1) & 1)) break;
+        // ClearDepthStencilView(dsv, flags, depth bits, stencil): flag 1
+        // depth, 2 stencil.
+        if (c.blob.size() < kDescriptorSize || !(u32(1) & 3)) break;
         GpuImage* d = depth_from_descriptor(c.blob.data());
         if (!d) break;
+        VkImageAspectFlags aspects = 0;
+        if (u32(1) & 1) aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (u32(1) & 2) aspects |= depth_aspects(d->image.format) & VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (!aspects) break;
         end_rendering();
         float depth;
         const uint32_t bits = u32(2);
         std::memcpy(&depth, &bits, 4);
         VkClearDepthStencilValue v{std::isfinite(depth) ? std::clamp(depth, 0.0f, 1.0f) : 0.0f, u32(3) & 0xff};
-        VkImageSubresourceRange range{depth_aspects(d->image.format), 0, 1, 0, 1};
+        VkImageSubresourceRange range{aspects, 0, 1, 0, 1};
         core_.fn().vkCmdClearDepthStencilImage(cmd_, d->image.image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &range);
         full_barrier();
         break;
@@ -2156,6 +2304,14 @@ public:
     if ((root->flags & 0x800) && state_.heaps[1]) s[r++] = tokens.add(state_.heaps[1], 1 << 20);
   }
 
+  bool resolving_written_ = false;  // (see gpu::ScalarRun::resolving_written)
+  static bool direct_buffers() {
+    static const bool on = [] {
+      const char* e = std::getenv("XBEM_DIRECT_BUFFERS");
+      return !e || *e != '0';
+    }();
+    return on;
+  }
   void resolve(gpu::SlotKind kind, const uint32_t* w, uint32_t* out, const Tokens& tokens) {
     switch (kind) {
       case gpu::SlotKind::Buffer: {
@@ -2183,7 +2339,11 @@ public:
         // guest address); anything else is copied into the ring.
         const uint64_t limited = std::min<uint64_t>(size, 64ull << 20);
         const bool mirrored = size && host && memory_.require(host, limited);
-        const uint64_t a = mirrored ? host : (size && host ? upload(host, size) : ring_.address) | gpu::mem::kDirect;
+        uint64_t a = mirrored ? host : (size && host ? upload(host, size) : ring_.address) | gpu::mem::kDirect;
+        // Buffers the shader only reads, in one contiguous run of the GPU's
+        // copy: its device address (no translation per access).
+        if (mirrored && !resolving_written_ && direct_buffers())
+          if (const VkDeviceAddress d = memory_.direct(host, limited)) a = d | gpu::mem::kDirect;
         if (!mirrored && size && host) {
           char where[256] = {};
           if (!describe_virtual_memory(host, where, sizeof where)) describe_xmem_allocation(host, where, sizeof where);
@@ -2284,6 +2444,7 @@ public:
       depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
       depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
       ri.pDepthAttachment = &depth;
+      if (depth_aspects(state_.depth->image.format) & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &depth;
     }
     core_.fn().vkCmdBeginRendering(cmd_, &ri);
     rendering_ = true;
@@ -2398,14 +2559,25 @@ public:
         }
         return ok;
       };
-      run.resolve = [&](gpu::SlotKind kind, const uint32_t* w, uint32_t* out) { resolve(kind, w, out, tokens); };
+      run.resolve = [&](gpu::SlotKind kind, const uint32_t* w, uint32_t* out) {
+        resolving_written_ = run.resolving_written;
+        resolve(kind, w, out, tokens);
+        resolving_written_ = false;
+      };
       static const uint64_t trace_ps = [] {
         const char* t = std::getenv("XBEM_TRACE_PS");
         return t ? std::strtoull(t, nullptr, 16) : 0ull;
       }();
       static uint64_t ps_draws = 0;  // traced at draws 1, 2, 4, 8, ... of that shader
       trace_textures_ = k == 1 && trace_ps && trace_ps == p->ps_hash && std::has_single_bit(++ps_draws);
-      if (trace_textures_) XBEM_INFO("gpu", "draw #{} with ps {:016x}:", ps_draws, p->ps_hash);
+      if (trace_textures_)
+        XBEM_INFO("gpu", "draw #{} with ps {:016x}: {} x {} instances, target {}x{}, depth {} (control {:#x} has {}), "
+                  "viewport {}x{}, cull {:#x}, stencil control {:#x} refmask {:#x}/{:#x} ref {}",
+                  ps_draws, p->ps_hash, count, instances, state_.target ? state_.target->image.width : 0,
+                  state_.target ? state_.target->image.height : 0,
+                  state_.depth ? static_cast<int>(state_.depth->image.format) : -1, p->db_depth_control, p->has_registers,
+                  state_.viewport.width, state_.viewport.height, p->pa_su_sc_mode_cntl, p->db_stencil_control,
+                  p->db_stencil_refmask, p->db_stencil_refmask_bf, state_.stencil_ref);
       const bool ok_run = gpu::run_scalar(*stages[k], run, words[k]);
       trace_textures_ = false;
       if (!ok_run) {
@@ -2499,6 +2671,9 @@ public:
       const uint32_t n = std::min(part, total - first);
       if (slow) note_wave_work(cost_key, instanced ? 0 : 1, instanced ? n : 0,
                                instanced ? cost.instance_ms * n : cost.draw_ms);
+      // (the work recorded since the last draw - uploads, copies, barriers -
+      // as its own entry)
+      gpu_mark(cost_key ^ 0x5e7u, [&] { return std::format("before ps {:016x} (uploads, copies, barriers)", p->ps_hash); });
       begin_rendering();
       f.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
       f.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set_, 0, nullptr);
@@ -2507,12 +2682,16 @@ public:
       f.vkCmdPushConstants(cmd_, layout_, kGraphicsStages, 16, 8, &table);
       f.vkCmdSetViewport(cmd_, 0, 1, &vp);
       f.vkCmdSetScissor(cmd_, 0, 1, &sc);
+      f.vkCmdSetStencilReference(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, state_.stencil_ref);
+      const bool stat = stats_pool_ && queries_ && p->ps_hash == stats_ps() && stat_queries_ < kStatQueries;
+      if (stat) f.vkCmdBeginQuery(cmd_, stats_pool_, stat_queries_, 0);
       if (indexed) {
         f.vkCmdBindIndexBuffer(cmd_, ring_.buffer, index_at, index_type);
         f.vkCmdDrawIndexed(cmd_, count, n, 0, 0, start_instance + first);
       } else {
         f.vkCmdDraw(cmd_, count, n, 0, start_instance + first);
       }
+      if (stat) f.vkCmdEndQuery(cmd_, stats_pool_, stat_queries_++);
       gpu_mark(cost_key, [&] {
         return std::format("vs {:016x}{} ps {:016x}{}", p->vs_hash, vs->shader.wave ? " (wave)" : "", p->ps_hash,
                            ps && ps->shader.wave ? " (wave)" : "");
@@ -2728,7 +2907,11 @@ public:
       if (!stale && reads_gpu_output(address, size)) stale = true;
       return tokens.read(address, out, size);
     };
-    run.resolve = [&](gpu::SlotKind kind, const uint32_t* w, uint32_t* out) { resolve(kind, w, out, tokens); };
+    run.resolve = [&](gpu::SlotKind kind, const uint32_t* w, uint32_t* out) {
+      resolving_written_ = run.resolving_written;
+      resolve(kind, w, out, tokens);
+      resolving_written_ = false;
+    };
     std::vector<uint32_t> words;
     written_.clear();
     if (!gpu::run_scalar(cs->shader, run, words)) return skip_dispatch("scalar run");

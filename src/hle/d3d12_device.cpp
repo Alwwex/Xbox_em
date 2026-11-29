@@ -1601,6 +1601,10 @@ void decode_pipeline_registers(GraphicsPipeline& p) {
     if (!blend) continue;
     for (size_t k = 0; k < 8; ++k) p.cb_blend[k] = w(i + k);
     p.db_depth_control = w(i - 6);
+    p.pa_su_sc_mode_cntl = w(i - 12);
+    p.db_stencil_control = w(i - 5);
+    p.db_stencil_refmask = w(i - 4);
+    p.db_stencil_refmask_bf = w(i - 3);
     p.has_registers = true;
     return;
   }

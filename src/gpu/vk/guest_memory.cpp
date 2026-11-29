@@ -155,6 +155,21 @@ bool GuestMemory::require(uint64_t va, uint64_t size) {
   return any;
 }
 
+VkDeviceAddress GuestMemory::direct(uint64_t va, uint64_t size) {
+  if (!ready() || !size) return 0;
+  VkDeviceAddress first = 0, expect = 0;
+  for (uint64_t p = va & ~(kPage - 1); p < va + size; p += kPage) {
+    const uint32_t* e = entry(p, false);
+    if (!e || !*e) return 0;
+    const uint32_t idx = *e;
+    const VkDeviceAddress a = chunks_[idx / kChunkPages].address + uint64_t{idx % kChunkPages} * kPage;
+    if (!first) first = a;
+    else if (a != expect) return 0;
+    expect = a + kPage;
+  }
+  return first + (va & (kPage - 1));
+}
+
 void GuestMemory::forget_range(uint64_t va, uint64_t size) {
   const uint64_t end = std::min<uint64_t>(va + size, 1ull << 40);
   for (uint64_t p = va & ~(kPage - 1); p < end;) {

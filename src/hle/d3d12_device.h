@@ -47,6 +47,9 @@ struct GraphicsPipeline {
   bool has_registers = false;
   uint32_t cb_blend[8] = {};
   uint32_t db_depth_control = 0;
+  uint32_t pa_su_sc_mode_cntl = 0;
+  // DB_STENCIL_CONTROL (5 dwords before) and DB_STENCILREFMASK, _BF (4, 3).
+  uint32_t db_stencil_control = 0, db_stencil_refmask = 0, db_stencil_refmask_bf = 0;  // 12 dwords before the blend block: CULL_FRONT bit 0, CULL_BACK 1, FACE (CW front) 2
 };
 
 // A console compute pipeline (device slot 67, DeserializeComputePipelineStateX):
