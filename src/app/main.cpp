@@ -29,6 +29,7 @@ void print_usage() {
       "                                  translate a captured RDNA2 shader to GLSL (Vulkan); --pipeline\n"
       "                                  builds the compute pipeline on the Vulkan device instead\n"
       "  gpu-translate --pipeline-glsl <shader.comp>   the same for a GLSL compute shader\n"
+      "  gpu-translate --warm <dump dir> [threads]     build the dumped compute shaders' pipelines into the cache\n"
       "  hle [module]                    list HLE modules / implemented functions\n"
       "  hexdump <file> <rva> [len]      bytes of a PE file at an RVA (hex), e.g. code to disassemble\n"
       "  func <file> <rva>... | -        the function an RVA is in (.pdata) and an objdump command for it;\n"

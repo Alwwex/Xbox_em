@@ -14,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #include "common/file.h"
 #include "common/log.h"
@@ -23,6 +24,7 @@
 #if defined(XBEM_HAVE_VULKAN)
 #include "gpu/vk/vk_core.h"
 #endif
+#include "hle/d3d12_internal.h"
 #include "hle/gameinput.h"
 #include "hle/registry.h"
 #include "loader/pe_image.h"
@@ -554,6 +556,12 @@ int compute_pipeline_check(const std::string& glsl) {
 }
 
 int cmd_gpu_translate(const Args& args) {
+  if (args.size() >= 2 && args[0] == "--warm") {
+    const unsigned threads =
+        args.size() >= 3 ? static_cast<unsigned>(std::strtoul(args[2].c_str(), nullptr, 10))
+                         : std::max(1u, std::thread::hardware_concurrency());
+    return hle::d3d12::render_warm(args[1], threads);
+  }
   if (args.size() >= 2 && args[0] == "--pipeline-glsl") {
     std::ifstream in(args[1]);
     return compute_pipeline_check(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
@@ -563,7 +571,8 @@ int cmd_gpu_translate(const Args& args) {
   if (args.size() < 2 || (args[1] != "vs" && args[1] != "ps" && args[1] != "cs")) {
     out("usage: xbem gpu-translate <shader.bin> vs|ps|cs [cs-info.bin [--pipeline]]\n"
         "       xbem gpu-translate --coverage <dump dir> [--validate]\n"
-        "       xbem gpu-translate --pipeline-glsl <shader.comp>\n");
+        "       xbem gpu-translate --pipeline-glsl <shader.comp>\n"
+        "       xbem gpu-translate --warm <dump dir> [threads]\n");
     return 2;
   }
   const auto bytes = read_file(args[0]);

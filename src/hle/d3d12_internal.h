@@ -63,6 +63,8 @@ bool is_display_resource(const ResourceState* r);
 
 // The Vulkan renderer (d3d12_render.cpp).
 bool render_start();
+// xbem gpu-warm: compute pipelines of a --dump-shaders directory into the pipeline cache.
+int render_warm(const std::string& dir, unsigned threads);
 bool render_active();
 void render_execute(const std::vector<RecordedCommand>& commands);
 void render_present();

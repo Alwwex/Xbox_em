@@ -13,7 +13,7 @@
 set -u
 cd "$(dirname "$0")/.."
 LOG=$1; SECONDS_TOTAL=${2:-430}; shift; shift || true
-GAME=${XBEM_GAME_DIR:-/mnt/d/GTAVI/GTAVI}
+GAME=${XBEM_GAME_DIR:-/mnt/nvme/GTAVI/GTAVI}
 # With saved settings (XGameSave, ~/.local/share/xbem/saves) the title shows
 # one screen ("ACCOUNT PICKER (Y)  XBEM (A)") and A starts the story load.
 # The first run without saves needs the whole settings sequence:
@@ -51,17 +51,30 @@ n = len(px) // 3
 bright = sum(1 for k in range(0, n, 7) if px[3*k] > 200 and px[3*k+1] > 200 and px[3*k+2] > 200)
 print(bright * 1000 * 7 // max(1, n))' "$1" 2>/dev/null || echo 1000
 }
+# The title's memory must not be swapped out: the kernel kept the game files
+# it read in the page cache and moved 1.5 GB of the emulator to the swap
+# partition (on a slow HDD here) within three minutes, so threads waited on
+# the disk at every touch of it. A user scope with no swap (cgroup v2, no
+# root needed); XBEM_ALLOW_SWAP=1 runs without it.
+NOSWAP=
+if [ -z "${XBEM_ALLOW_SWAP:-}" ] && command -v systemd-run > /dev/null &&
+   systemd-run --user --scope --quiet -p MemorySwapMax=0 true 2> /dev/null; then
+  NOSWAP="systemd-run --user --scope --quiet -p MemorySwapMax=0"
+fi
 for try in $(seq 1 "${XBEM_RUN_TRIES:-3}"); do
   rm -f "$CHECK"
-  timeout -s INT -k 30 "$SECONDS_TOTAL" ./build/bin/xbem run "$GAME" --continue-after-breakpoint --press "$P" \
+  timeout -s INT -k 30 "$SECONDS_TOTAL" $NOSWAP ./build/bin/xbem run "$GAME" --continue-after-breakpoint --press "$P" \
     --skip-fault 0x23cf683:11 --skip-fault 0x2215c35:11 --screenshot "$CHECK@$CHECK_AT" "$@" > "$LOG" 2>&1 &
   RUN=$!
   sleep 2
   PID=$(pgrep -P "$RUN" | head -1)  # xbem itself (timeout forwards signals to it too)
   PID=${PID:-$RUN}
   until [ -s "$CHECK" ] || ! kill -0 "$PID" 2>/dev/null; do sleep 2; done
-  sleep 1
-  if [ -s "$CHECK" ] && [ "$(brightness "$CHECK")" -gt 5 ]; then
+  sleep 4  # the status line of the same 30 s
+  # The story's scene runs thousands of compute dispatches (the menus a few
+  # thousand in all); its opening credits are white text too.
+  DISPATCHES=$(grep -o 'dispatches [0-9]*' "$LOG" | tail -1 | grep -o '[0-9]*')
+  if [ -s "$CHECK" ] && [ "$(brightness "$CHECK")" -gt 5 ] && [ "${DISPATCHES:-0}" -lt 20000 ]; then
     echo "try $try: still in the menus at $CHECK_AT s - starting again" >&2
     kill -INT "$PID" 2>/dev/null
     wait $RUN

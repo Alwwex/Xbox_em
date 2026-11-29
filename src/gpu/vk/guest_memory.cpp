@@ -263,15 +263,26 @@ void GuestMemory::end_submission() {
   // Parts the guest's CPU wrote while the GPU ran: a page copied back whole
   // would undo those writes (GTA VI keeps CPU objects in pages it also maps
   // for the GPU; restored stale bytes crashed its worker threads). Without a
-  // snapshot to merge with, the CPU's bytes win there.
-  pg::Changes during;
-  pg::collect(during);
-  std::unordered_map<uint64_t, uint16_t> cpu_wrote;
-  for (const auto& [id, mask] : during.written) cpu_wrote[id] |= mask;
-  pending_.remapped.insert(pending_.remapped.end(), during.remapped.begin(), during.remapped.end());
-  pending_.written.insert(pending_.written.end(), during.written.begin(), during.written.end());
+  // snapshot to merge with, the CPU's bytes win there. Only the pages the GPU
+  // wrote are scanned (the rest wait for the next begin_submission).
   uint32_t* w = words() + kWrittenWord;
   const size_t n = (pages_.size() + 1) / 2;
+  std::vector<uint64_t> gpu_vas;
+  for (size_t i = 0; i < n; ++i) {
+    if (!w[i]) continue;
+    for (uint32_t h = 0; h < 2; ++h) {
+      const auto idx = static_cast<uint32_t>(i * 2 + h);
+      if (!(w[i] >> (h * 16) & 0xffff) || !idx || idx >= pages_.size() || !pages_[idx].id) continue;
+      gpu_vas.insert(gpu_vas.end(), pages_[idx].vas.begin(), pages_[idx].vas.end());
+    }
+  }
+  std::unordered_map<uint64_t, uint16_t> cpu_wrote;
+  if (!gpu_vas.empty()) {
+    pg::Changes during;
+    pg::collect_pages(gpu_vas, during);
+    for (const auto& [id, mask] : during.written) cpu_wrote[id] |= mask;
+    pending_.written.insert(pending_.written.end(), during.written.begin(), during.written.end());
+  }
   for (size_t i = 0; i < n; ++i) {
     if (!w[i]) continue;
     for (uint32_t h = 0; h < 2; ++h) {

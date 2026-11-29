@@ -1,5 +1,6 @@
 #include "platform/page_tracker.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -7,6 +8,7 @@
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "common/log.h"
 #include "platform/memory.h"
@@ -325,6 +327,38 @@ void collect(Changes& out) {
   out.remapped.swap(s.remapped);
   out.written.assign(s.written.begin(), s.written.end());
   s.written.clear();
+}
+
+void collect_pages(const std::vector<uint64_t>& vas, Changes& out) {
+  out.remapped.clear();
+  out.written.clear();
+  State& s = state();
+  std::lock_guard lock(s.mutex);
+  init_tracking(s);
+  if (!s.tracking) {
+    for (uint64_t va : vas)
+      if (const uint64_t id = id_at(s, va); id && s.watched.count(id)) out.written.emplace_back(id, 0xffff);
+    return;
+  }
+  std::vector<uint64_t> sorted;
+  for (uint64_t va : vas)
+    if (s.watched_vas.count(va & ~(kPageSize - 1))) sorted.push_back(va & ~(kPageSize - 1));
+  std::sort(sorted.begin(), sorted.end());
+  sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+  std::unordered_map<uint64_t, uint16_t> found;
+  for (size_t i = 0; i < sorted.size();) {
+    const uint64_t start = sorted[i];
+    uint64_t end = start + kPageSize;
+    for (++i; i < sorted.size() && sorted[i] == end; ++i) end += kPageSize;
+    scan_written(s, start, end - start, [&](uint64_t a, uint64_t n) {
+      for (uint64_t p = a & ~(kPageSize - 1); p < a + n; p += kPageSize) {
+        const uint64_t id = id_at(s, p);
+        if (!id || !s.watched.count(id)) continue;
+        found[id] |= parts_mask(std::max(p, a) - p, std::min(p + kPageSize, a + n) - p);
+      }
+    });
+  }
+  out.written.assign(found.begin(), found.end());
 }
 
 bool read_page(uint64_t id, void* out) {

@@ -59,6 +59,7 @@ namespace xbem::gpu::vk {
   X(vkCreateSampler)                             \
   X(vkCreateShaderModule)                        \
   X(vkDestroyShaderModule)                       \
+  X(vkDestroyPipeline)                           \
   X(vkCreateDescriptorSetLayout)                 \
   X(vkCreatePipelineLayout)                      \
   X(vkCreateGraphicsPipelines)                   \

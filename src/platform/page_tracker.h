@@ -59,6 +59,11 @@ struct Changes {
 };
 // Moves what changed since the last call into `out` (cleared first).
 void collect(Changes& out);
+// The same for the watched pages at the given 64 KiB addresses only (their
+// writes since the last collect, which are then not reported again);
+// `remapped` stays empty - ranges whose backing changed wait for collect().
+// A scan of the whole watched set walks hundreds of MiB of page tables.
+void collect_pages(const std::vector<uint64_t>& vas, Changes& out);
 
 // Contents of page `id` (64 KiB; unmapped parts read as zero).
 bool read_page(uint64_t id, void* out);

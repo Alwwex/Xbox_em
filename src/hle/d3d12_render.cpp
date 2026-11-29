@@ -585,8 +585,8 @@ class Renderer {
     if (now - stats_since_ >= std::chrono::seconds(10)) {
       const auto span = std::chrono::duration_cast<std::chrono::milliseconds>(now - stats_since_).count();
       XBEM_INFO("gpu", "last {} ms: {} submissions ({} to read GPU results on the CPU), {} ms waiting for the GPU; "
-                "shaders so far: {} ms translating, {} glslang runs {} ms, {} pipelines {} ms ({} graphics {} ms, on "
-                "the render thread)",
+                "shaders so far: {} ms translating, {} glslang runs {} ms, {} pipelines {} ms ({} graphics {} ms; on "
+                "workers)",
                 span, gpu_submissions_, flushes_for_gpu_output_, gpu_wait_us_ / 1000, translate_us_.load() / 1000,
                 glslang_runs_.load(), glslang_us_.load() / 1000, pipelines_created_.load(), pipeline_us_.load() / 1000,
                 graphics_pipelines_.load(), graphics_pipeline_us_.load() / 1000);
@@ -601,6 +601,81 @@ class Renderer {
     uploads_.clear();
   }
 
+public:
+  // xbem gpu-warm: builds the compute pipelines of a --dump-shaders
+  // directory (cs-native_<hash>.bin + cs-info_<hash>.bin) the way a run
+  // does - same translation, SPIR-V cache and pipeline layout - into the
+  // pipeline cache, on `threads` threads, so a run finds them built. The
+  // NVIDIA compiler takes tens of seconds for the largest ones, which in a
+  // run happens while the title waits on their results.
+  int warm_compute(const fs::path& dir, unsigned threads) {
+    std::vector<uint64_t> hashes;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+      const std::string name = e.path().filename().string();
+      if (name.starts_with("cs-native_") && name.ends_with(".bin") && name.size() == 10 + 16 + 4)
+        hashes.push_back(std::strtoull(name.substr(10, 16).c_str(), nullptr, 16));
+    }
+    std::sort(hashes.begin(), hashes.end());
+    const auto read = [](const fs::path& f) {
+      std::ifstream in(f, std::ios::binary);
+      return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    std::atomic<size_t> next{0}, built{0}, failed{0}, slow{0};
+    std::mutex out_mutex;
+    const auto started = std::chrono::steady_clock::now();
+    const auto work = [&] {
+      for (size_t i; (i = next.fetch_add(1)) < hashes.size();) {
+        const uint64_t h = hashes[i];
+        const auto code = read(dir / std::format("cs-native_{:016x}.bin", h));
+        const auto state = read(dir / std::format("cs-info_{:016x}.bin", h));
+        const gpu::ComputeInfo info = gpu::ComputeInfo::from_state(state.data(), state.size());
+        const auto t0 = std::chrono::steady_clock::now();
+        const gpu::TranslatedShader shader =
+            gpu::translate_shader(code.data(), code.size(), gpu::ShaderStage::Compute, &info);
+        std::string error = shader.ok ? std::string() : shader.error;
+        VkShaderModule module = shader.ok ? compile(shader.glsl, "comp", error) : VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        if (module) {
+          VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+          ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
+                      module, "main", nullptr};
+          ci.layout = compute_layout_;
+          if (core_.fn().vkCreateComputePipelines(core_.device(), pipeline_cache_, 1, &ci, nullptr, &pipeline) !=
+              VK_SUCCESS)
+            pipeline = VK_NULL_HANDLE, error = "pipeline creation failed";
+          ++pipelines_created_;
+        }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (pipeline) core_.fn().vkDestroyPipeline(core_.device(), pipeline, nullptr), ++built;
+        else ++failed;
+        if (module) core_.fn().vkDestroyShaderModule(core_.device(), module, nullptr);
+        if (s >= 5) ++slow;
+        std::lock_guard lock(out_mutex);
+        if (!error.empty() || s >= 5)
+          std::printf("%016llx: %s%.1f s (%zu KiB of GLSL)\n", static_cast<unsigned long long>(h),
+                      error.empty() ? "" : ("FAILED: " + error.substr(0, 120) + " - ").c_str(), s,
+                      shader.glsl.size() >> 10);
+        const size_t done = built + failed;
+        if (done % 50 == 0) {
+          std::printf("%zu of %zu done (%zu failed, %zu took 5 s or more), %.0f s\n", done, hashes.size(),
+                      failed.load(), slow.load(),
+                      std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+          save_pipeline_cache();
+        }
+        std::fflush(stdout);
+      }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < std::max(1u, threads); ++t) pool.emplace_back(work);
+    for (auto& t : pool) t.join();
+    save_pipeline_cache();
+    std::printf("%zu compute pipelines built, %zu failed, in %.0f s; pipeline cache saved\n", built.load(),
+                failed.load(), std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+    return failed ? 1 : 0;
+  }
+
+ private:
   // The pipeline cache to disk when pipelines were made since the last save.
   void save_pipeline_cache() {
     const uint64_t made = pipelines_created_.load();
@@ -1053,27 +1128,41 @@ class Renderer {
 
   // ---------------------------------------------------------- shaders
 
+  // Vertex and pixel shaders are translated and compiled on a worker (the
+  // render thread spent up to seconds per program on it - glslang on
+  // hundreds of KiB of GLSL - while the title waited): state 2 when the
+  // module is ready, 3 when it failed; draws skip them until then.
   ShaderEntry* shader(const std::vector<uint8_t>& code, uint64_t hash, gpu::ShaderStage stage) {
     auto it = shaders_.find(hash);
     if (it != shaders_.end()) return it->second.get();
     auto e = std::make_unique<ShaderEntry>();
-    const auto t_translate = std::chrono::steady_clock::now();
-    e->shader = gpu::translate_shader(code.data(), code.size(), stage);
-    add_us(translate_us_, t_translate);
-    {
-      std::lock_guard lock(tags_mutex_);  // (the loop guard reports wave-mode vertex/pixel shaders too)
-      shader_tags_[e->shader.tag] = hash;
-    }
-    if (!e->shader.ok) e->error = e->shader.error;
-    else e->module = compile(e->shader.glsl, stage == gpu::ShaderStage::Vertex ? "vert" : "frag", e->error);
-    note_glsl_size(hash, e->shader.glsl.size());
-    // The GLSL (megabytes for large wave-mode programs) is not needed any more.
-    std::string().swap(e->shader.glsl);
-    if (!e->error.empty())
-      XBEM_WARN("gpu", "{} shader {:016x}: {}", stage == gpu::ShaderStage::Vertex ? "vertex" : "pixel", hash,
-                e->error);
     ShaderEntry* raw = e.get();
     shaders_[hash] = std::move(e);
+    auto bytes = std::make_shared<std::vector<uint8_t>>(code);
+    const auto prepare = [this, raw, bytes, hash, stage] {
+      const auto t_translate = std::chrono::steady_clock::now();
+      raw->shader = gpu::translate_shader(bytes->data(), bytes->size(), stage);
+      add_us(translate_us_, t_translate);
+      {
+        std::lock_guard lock(tags_mutex_);  // (the loop guard reports wave-mode vertex/pixel shaders too)
+        shader_tags_[raw->shader.tag] = hash;
+      }
+      if (!raw->shader.ok) raw->error = raw->shader.error;
+      else raw->module = compile(raw->shader.glsl, stage == gpu::ShaderStage::Vertex ? "vert" : "frag", raw->error);
+      note_glsl_size(hash, raw->shader.glsl.size());
+      // The GLSL (megabytes for large wave-mode programs) is not needed any more.
+      std::string().swap(raw->shader.glsl);
+      if (!raw->error.empty())
+        XBEM_WARN("gpu", "{} shader {:016x}: {}", stage == gpu::ShaderStage::Vertex ? "vertex" : "pixel", hash,
+                  raw->error);
+      raw->state.store(raw->module ? 2 : 3, std::memory_order_release);
+    };
+    static const bool sync = [] {
+      const char* e = std::getenv("XBEM_SYNC_PIPELINES");
+      return e && *e == '1';
+    }();
+    if (sync) prepare();
+    else graphics_compile_pool().run(prepare);
     return raw;
   }
 
@@ -2064,6 +2153,9 @@ class Renderer {
     if (p->ps_code.empty() && !state_.depth) return skip("pipeline without a pixel shader, no depth target");
     ShaderEntry* vs = shader(p->vs_code, p->vs_hash, gpu::ShaderStage::Vertex);
     ShaderEntry* ps = p->ps_code.empty() ? nullptr : shader(p->ps_code, p->ps_hash, gpu::ShaderStage::Pixel);
+    const int vs_state = vs->state.load(std::memory_order_acquire);
+    const int ps_state = ps ? ps->state.load(std::memory_order_acquire) : 2;
+    if (vs_state < 2 || ps_state < 2) return skip("shader being prepared");
     if (!vs->module) return skip(std::format("vs {:016x} not translated", p->vs_hash));
     if (ps && !ps->module) return skip(std::format("ps {:016x} not translated", p->ps_hash));
     GpuImage* frame = state_.target ? state_.target : state_.depth;
@@ -2646,6 +2738,17 @@ bool render_start() {
 
 bool render_active() { return g_active.load(std::memory_order_relaxed); }
 
+int render_warm(const std::string& dir, unsigned threads) {
+  auto* r = new Renderer;
+  std::string info;
+  if (!r->start(info)) {
+    std::printf("no Vulkan renderer: %s\n", info.c_str());
+    return 1;
+  }
+  std::printf("building compute pipelines from %s on %s with %u threads\n", dir.c_str(), info.c_str(), threads);
+  return r->warm_compute(dir, threads);
+}
+
 void render_execute(const std::vector<RecordedCommand>& commands) {
   if (g_renderer) g_renderer->execute(commands);
 }
@@ -2661,6 +2764,7 @@ void render_present() {
 namespace xbem::hle::d3d12 {
 bool render_start() { return false; }
 bool render_active() { return false; }
+int render_warm(const std::string&, unsigned) { return 1; }
 void render_execute(const std::vector<RecordedCommand>&) {}
 void render_present() {}
 }  // namespace xbem::hle::d3d12
