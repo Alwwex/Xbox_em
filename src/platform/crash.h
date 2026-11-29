@@ -91,6 +91,7 @@ struct TraceMemory {
 struct TracepointOptions {
   int cond_reg = -1;
   bool cond_not_equal = false;
+  bool cond_greater = false;  // reg > value (unsigned)
   uint64_t cond_value = 0;
   TraceMemory memory[4];
   // Hits are counted and recorded but never logged (a tracepoint that only

@@ -149,6 +149,10 @@ bool start_thread(size_t stack_size, ThreadFn fn, void* arg, NativeThread& out) 
   size_t size = align_up(stack_size < 256 * 1024 ? 256 * 1024 : stack_size, page_size());
   if (size < static_cast<size_t>(PTHREAD_STACK_MIN)) size = PTHREAD_STACK_MIN;
   pthread_attr_setstacksize(&attr, size);
+  // glibc's default guard is one page: a host frame larger than that (driver
+  // shader compilers, translators running on a guest thread) skips it and
+  // writes into the neighbouring thread's stack. 1 MiB costs address space only.
+  pthread_attr_setguardsize(&attr, 1u << 20);
   auto* sb = new StartBlock{fn, arg};
   pthread_t tid;
   const int rc = pthread_create(&tid, &attr, posix_thread_main, sb);

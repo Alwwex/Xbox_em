@@ -86,7 +86,7 @@ add_custom_command(
   COMMENT "Guest DLL tlsdll.dll")
 
 set(GUEST_OUTPUTS ${GOUT}/gamelib.dll ${GOUT}/plugin.dll ${GOUT}/tlsdll.dll)
-foreach(prog hello threads tls files xgr unimplemented crash dlls seh seh_unhandled system hang breakpoint watch present)
+foreach(prog hello threads sigregs tls files xgr unimplemented crash dlls seh seh_unhandled system hang breakpoint watch present)
   set(extra_libs -lkernelx -lxgameruntime)
   set(extra_deps ${GOUT}/libkernelx.a ${GOUT}/libxgameruntime.a)
   if(prog STREQUAL "system")
@@ -228,6 +228,7 @@ xbem_guest_test(coverage_report COMMAND coverage ${GOUT}
 if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
   xbem_guest_test(guest_hello COMMAND run ${GOUT}/hello.exe EXPECT "\\[guest\\] Hello from guest" "PASS hello")
   xbem_guest_test(guest_threads COMMAND run ${GOUT}/threads.exe EXPECT "PASS threads")
+  xbem_guest_test(guest_sigregs COMMAND run ${GOUT}/sigregs.exe EXPECT "PASS sigregs")
   xbem_guest_test(guest_tls COMMAND run ${GOUT}/tls.exe EXPECT "PASS tls")
   xbem_guest_test(guest_dlls COMMAND run ${GOUT}/dlls.exe EXPECT "gamelib.dll: relocated" "PASS dlls")
   xbem_guest_test(guest_files_package COMMAND run ${PKG} EXPECT "title: Files Test" "PASS files")

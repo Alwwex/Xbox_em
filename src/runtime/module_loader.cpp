@@ -1,5 +1,7 @@
 #include "runtime/module_loader.h"
 
+#include "runtime/amd_patch.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -99,6 +101,14 @@ LoadedModule* ModuleLoader::load_pe(const fs::path& path, const std::string& nam
 
   map_image(*m);
   index_exports(*m);
+  {
+    size_t clzero_loops = 0;
+    for (const pe::Section& sec : m->image->sections())
+      if (sec.executable() && sec.virtual_address + sec.mapped_size() <= m->size)
+        clzero_loops += patch_clzero_loops(m->base + sec.virtual_address, sec.mapped_size(),
+                                           reinterpret_cast<uint64_t>(m->base) + m->size);
+    if (clzero_loops) XBEM_INFO("loader", "{}: {} CLZERO loops rewritten to plain stores", name, clzero_loops);
+  }
 
   LoadedModule* raw = m.get();
   modules_.push_back(std::move(m));

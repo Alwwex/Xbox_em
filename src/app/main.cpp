@@ -51,7 +51,7 @@ void print_usage() {
       "      --trace-at ADDR[,ADDR...]   tracepoints: log registers and callers when the title's code\n"
       "                                  reaches ADDR (module!export[+hex], module+hex, or a hex RVA\n"
       "                                  in the executable); crash reports list the last hits.\n"
-      "                                  ADDR?reg=hex / ADDR?reg!=hex logs only matching hits;\n"
+      "                                  ADDR?reg=hex, ?reg!=hex, ?reg>hex log only matching hits;\n"
       "                                  ADDR@reg+off/len or ADDR@[reg+off]+off/len dumps memory\n"
       "                                  with each logged hit (up to 4 ranges, 1024 bytes each)\n"
       "      --trace-log [SKIP+]N        hits of each tracepoint logged as they happen (default 8),\n"

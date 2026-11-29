@@ -332,9 +332,11 @@ bool parse_trace_options(const std::string& spec, std::string& address, std::str
     address.resize(q);
     const size_t ne = condition.find("!=");
     const size_t eq = condition.find('=');
-    const size_t op = ne != std::string::npos ? ne : eq;
+    const size_t gt = condition.find('>');
+    const size_t op = ne != std::string::npos ? ne : eq != std::string::npos ? eq : gt;
     o.cond_reg = op == std::string::npos ? -1 : register_number(condition.substr(0, op));
     o.cond_not_equal = ne != std::string::npos;
+    o.cond_greater = ne == std::string::npos && eq == std::string::npos && gt != std::string::npos;
     const std::string value = op == std::string::npos ? std::string() : condition.substr(op + (o.cond_not_equal ? 2 : 1));
     try {
       size_t used = 0;
@@ -344,7 +346,7 @@ bool parse_trace_options(const std::string& spec, std::string& address, std::str
       o.cond_reg = -1;
     }
     if (o.cond_reg < 0) {
-      error = "bad condition " + condition + " (expected reg=hex or reg!=hex)";
+      error = "bad condition " + condition + " (expected reg=hex, reg!=hex or reg>hex)";
       return false;
     }
   }

@@ -61,6 +61,7 @@ add_library(xbem_core STATIC
   runtime/objects.cpp
   runtime/vfs.cpp
   runtime/trampolines.cpp
+  runtime/amd_patch.cpp
   runtime/module_loader.cpp
   runtime/process.cpp
   runtime/seh.cpp

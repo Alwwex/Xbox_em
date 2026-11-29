@@ -415,7 +415,7 @@ void note_patch(uint32_t kind, const char* what, uint64_t rip) {
   if (g_describer) g_describer(rip, where, sizeof where);
   std::snprintf(line, sizeof line, "[warn ][cpu  ] %s at %s is not supported by this CPU - %s\n", what,
                 where[0] ? where : "?",
-                kind <= 2 ? "replaced with a NOP (cache hint only)" : "emulated");
+                kind <= 2 ? "replaced with a NOP (cache hint only)" : kind == 8 ? "replaced with a NOP (wait hint)" : "emulated");
   write_str(line);
 }
 
@@ -511,6 +511,13 @@ bool emulate_sse4a(ucontext_t* uc) {
     uint64_t* dst = low(reg);
     *dst = (*dst & ~(mask << idx)) | ((*low(rm) & mask) << idx);
   }
+  // With XSAVE frames the kernel restores only the components marked in
+  // XSTATE_BV: SSE state saved in its initial configuration (bit clear)
+  // would come back as zeros and drop the result written above.
+  const auto* fx = reinterpret_cast<const uint8_t*>(uc->uc_mcontext.fpregs);
+  uint32_t magic1;
+  std::memcpy(&magic1, fx + 464, 4);
+  if (magic1 == 0x46505853u) *reinterpret_cast<uint64_t*>(const_cast<uint8_t*>(fx) + 512) |= 2;
   g[REG_RIP] += static_cast<greg_t>(size);
   return true;
 }
@@ -578,10 +585,9 @@ bool handle_unsupported_instruction(ucontext_t* uc) {
   }
   const DecodedPrefixes d = skip_prefixes(code);
   const size_t i = d.opcode;
-  const bool opsize = d.opsize;
   if (code[i] != 0x0F) return false;
   const uint8_t op = code[i + 1], modrm = code[i + 2];
-  if (op == 0x1F && opsize && ((modrm >> 3) & 7) == 0) return true;  // patched by another thread meanwhile
+  if (op == 0x1F) return true;  // patched into a NOP by another thread meanwhile
   if (op == 0x01 && i == 0) {
     if (modrm == 0xFC) {  // CLZERO: zero the 64-byte line at RAX
       note_patch(4, "CLZERO", rip);
@@ -592,7 +598,15 @@ bool handle_unsupported_instruction(ucontext_t* uc) {
       return true;
     }
     if (modrm == 0xFA || modrm == 0xFB) {  // MONITORX / MWAITX: wake up at once
-      g[REG_RIP] += 3;
+      // 0F 01 FA/FB -> 0F 1F FA/FB (NOP edx/ebx, same length): one byte, so
+      // other threads see either form. Spin loops then run without a signal
+      // per iteration.
+      if (make_writable(rip + 1, 1)) {
+        code[1] = 0x1F;
+        __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + 3));
+      } else {
+        g[REG_RIP] += 3;
+      }
       note_patch(8, modrm == 0xFA ? "MONITORX" : "MWAITX", rip);
       return true;
     }
@@ -720,8 +734,10 @@ void record_hit(Tracepoint& t, const greg_t* g) {
     write_str(line);
   }
   const TracepointOptions& o = t.options;
-  if (o.cond_reg >= 0 && (static_cast<uint64_t>(g[kUnwindOrder[o.cond_reg]]) == o.cond_value) == o.cond_not_equal)
-    return;
+  if (o.cond_reg >= 0) {
+    const uint64_t v = static_cast<uint64_t>(g[kUnwindOrder[o.cond_reg]]);
+    if (o.cond_greater ? v <= o.cond_value : (v == o.cond_value) == o.cond_not_equal) return;
+  }
   const uint64_t m = t.matched.fetch_add(1) + 1;
   TraceHit& h = t.ring[(m - 1) % Tracepoint::kRing];
   h.seq = 0;
@@ -1030,11 +1046,20 @@ void print_watchpoint_summary() {
 }
 
 // SIGTRAP: a tracepoint's int3, or the single step over its instruction.
-bool handle_tracepoint_trap(ucontext_t* uc) {
+bool handle_tracepoint_trap(const siginfo_t* info, ucontext_t* uc) {
   // The instruction a tracepoint steps over can itself write a watched page:
   // that single step then ends both.
   const bool watch_step = handle_watch_step(uc);
   greg_t* g = uc->uc_mcontext.gregs;
+  // int3 traps come as SI_KERNEL, single steps as TRAP_TRACE. A thread about
+  // to step over a tracepoint's instruction can find the int3 put back by
+  // another thread that finished its step: that is a new hit, not the end of
+  // the step (returning would resume one byte into the instruction).
+  const bool int3 = info && info->si_code == SI_KERNEL;
+  if (t_trace_step >= 0 && int3) {
+    t_trace_step = -1;
+    g[REG_EFL] &= ~kTrapFlag;
+  }
   if (t_trace_step >= 0) {
     Tracepoint& t = g_tracepoints[t_trace_step];
     t_trace_step = -1;
@@ -1163,7 +1188,29 @@ thread_local sigjmp_buf* volatile t_guard = nullptr;
 uint64_t g_crash_dumps[8][2];
 int g_crash_dump_count = 0;
 
+std::atomic<uint64_t> g_signal_counts[32][4];  // [signal][si_code class]
+
+void count_signal(int sig, const siginfo_t* info) {
+  if (sig <= 0 || sig >= 32) return;
+  const int c = !info ? 3 : info->si_code == SI_KERNEL ? 0 : info->si_code > 0 ? 1 : 2;
+  g_signal_counts[sig][c].fetch_add(1, std::memory_order_relaxed);
+}
+
+void print_signal_counts() {
+  char line[200];
+  write_str("Signals handled so far (kernel / fault codes / sent by a process):\n");
+  for (int sig = 1; sig < 32; ++sig) {
+    const uint64_t a = g_signal_counts[sig][0].load(), b = g_signal_counts[sig][1].load(),
+                   c = g_signal_counts[sig][2].load();
+    if (!a && !b && !c) continue;
+    std::snprintf(line, sizeof line, "  %s: %llu / %llu / %llu\n", strsignal(sig), static_cast<unsigned long long>(a),
+                  static_cast<unsigned long long>(b), static_cast<unsigned long long>(c));
+    write_str(line);
+  }
+}
+
 void crash_handler(int sig, siginfo_t* info, void* ctx_raw) {
+  count_signal(sig, info);
 #if defined(__x86_64__)
   if (sig == SIGSEGV && handle_watch_fault(info, static_cast<ucontext_t*>(ctx_raw))) return;
   if ((sig == SIGSEGV || sig == SIGBUS) && t_guard) {
@@ -1178,7 +1225,7 @@ void crash_handler(int sig, siginfo_t* info, void* ctx_raw) {
     siglongjmp(*back, 1);
   }
   if (sig == SIGILL && handle_unsupported_instruction(static_cast<ucontext_t*>(ctx_raw))) return;
-  if (sig == SIGTRAP && handle_tracepoint_trap(static_cast<ucontext_t*>(ctx_raw))) return;
+  if (sig == SIGTRAP && handle_tracepoint_trap(info, static_cast<ucontext_t*>(ctx_raw))) return;
   if (sig == SIGSEGV) {
     greg_t* g = static_cast<ucontext_t*>(ctx_raw)->uc_mcontext.gregs;
     const uint64_t rip = static_cast<uint64_t>(g[REG_RIP]);
@@ -1388,6 +1435,7 @@ void crash_handler(int sig, siginfo_t* info, void* ctx_raw) {
   if (g_context_printer) g_context_printer(&write_str);
   print_tracepoint_summary();
   print_watchpoint_summary();
+  print_signal_counts();
   // Last: the walk follows the title's unwind data through its stack; should
   // it fault anyway, everything above is already written.
   if (g_backtrace_printer && slot && slot->stack_high) {
