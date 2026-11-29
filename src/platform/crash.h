@@ -13,6 +13,13 @@ using AddressDescriber = void (*)(uint64_t address, char* out, size_t out_size);
 // guest-oriented crash report (registers, module+offset) and exit.
 void install_crash_handler(AddressDescriber describer);
 
+// Copies `size` bytes from `src` with a plain memcpy, the crash handler
+// recovering when a page cannot be read: 1 copied, 0 a page was unreadable
+// (part of `dst` written), -1 the crash handler is not installed (the
+// caller reads another way). Far cheaper than process_vm_readv for the many
+// small reads of guest memory.
+int guarded_read(void* dst, const void* src, size_t size);
+
 // Each thread needs its own alternate signal stack so that a stack overflow in
 // guest code can still be reported.
 void setup_thread_signal_stack();

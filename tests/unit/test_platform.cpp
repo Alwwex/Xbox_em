@@ -22,6 +22,29 @@ TEST(safe_read_valid_and_invalid) {
 #if defined(__x86_64__) && !defined(_WIN32)
 #include "platform/crash.h"
 
+// With the crash handler installed, safe_read copies directly and recovers
+// from the fault - repeatedly (the signal must not stay blocked after the
+// first recovery), and across a page boundary.
+TEST(safe_read_guarded_copy) {
+  platform::install_crash_handler(nullptr);
+  const char text[] = "guarded";
+  char out[sizeof text] = {};
+  CHECK(platform::guarded_read(out, text, sizeof text) == 1);
+  CHECK(std::memcmp(out, text, sizeof text) == 0);
+  const size_t ps = platform::page_size();
+  auto* p = static_cast<uint8_t*>(platform::map_anywhere(2 * ps, ps, platform::Prot::RW));
+  CHECK(p != nullptr);
+  std::memset(p, 0x5a, 2 * ps);
+  CHECK(platform::protect(p + ps, ps, platform::Prot::None));
+  for (int i = 0; i < 3; ++i) {
+    CHECK(!platform::safe_read(0x10, out, 8));
+    CHECK(!platform::safe_read(reinterpret_cast<uint64_t>(p + ps - 4), out, 8));  // runs into the closed page
+    CHECK(platform::safe_read(reinterpret_cast<uint64_t>(p + ps - 8), out, 8));
+    CHECK(static_cast<uint8_t>(out[0]) == 0x5a);
+  }
+  platform::unmap(p, 2 * ps);
+}
+
 // CLWB / CLFLUSHOPT (Zen 2 has them; older host CPUs fault) become NOPs of the
 // same length, keeping the addressing bytes.
 TEST(patch_cache_hint_instructions) {

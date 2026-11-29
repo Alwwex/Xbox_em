@@ -1701,7 +1701,12 @@ class Translator {
             if (v.abs & 2) b = std::format("({} & 0x7fffffffu)", b);
           }
         } else if (insn.format == Format::Vop3) {
-          if (v.src[2] != kVccLo) return fail("v_cndmask with a condition other than vcc");
+          if (v.src[2] < 106 && dyn_[v.src[2]]) cond = std::format("(sd{} != 0u)", v.src[2]);  // a lane mask (above)
+          else if (v.src[2] != kVccLo) return fail("v_cndmask with a condition other than vcc");
+          if (v.neg & 1) a = std::format("({} ^ 0x80000000u)", a);
+          if (v.neg & 2) b = std::format("({} ^ 0x80000000u)", b);
+          if (v.abs & 1) a = std::format("({} & 0x7fffffffu)", a);
+          if (v.abs & 2) b = std::format("({} & 0x7fffffffu)", b);
         }
         line(std::format("{} = {} ? {} : {};", vreg(v.dst), cond, b, a));
         return true;
@@ -2066,7 +2071,11 @@ class Translator {
       for (const auto& [k, o] : kOps)
         if (op == k) cmp = o;
       if (!cmp && op != "f" && op != "t" && op != "tru") return fail("");
-      if (!wave_ && compare_dst(insn, v) != kVccLo) return fail("compare into an SGPR pair");
+      // Per-lane mode, a compare into an SGPR (pair): a GPU-side SGPR that
+      // holds all ones or zero in each lane - what this lane's bit of the
+      // mask would be - for s_and/s_or of masks and v_cndmask.
+      const uint32_t lane_mask_dst = !wave_ && compare_dst(insn, v) != kVccLo ? compare_dst(insn, v) : kNull;
+      if (lane_mask_dst != kNull && (to_exec || lane_mask_dst >= 105)) return fail("compare into an SGPR pair");
       if (op == "f" || op == "t" || op == "tru") {
         a = b = "0u";
         cmp = op == "f" ? "!=" : "==";
@@ -2114,6 +2123,11 @@ class Translator {
       else if (op == "neq" && type == "f32") e = std::format("!({} == {})", a, b);
       else if (unordered) e = std::format("!({} {} {})", a, std::string_view(cmp) == ">=" ? "<" : std::string_view(cmp) == ">" ? "<=" : std::string_view(cmp) == "<=" ? ">" : ">=", b);
       if (!wave_) {
+        if (lane_mask_dst != kNull) {
+          line(std::format("sd{0} = ({1}) ? 0xffffffffu : 0u; sd{2} = sd{0};", lane_mask_dst, e, lane_mask_dst + 1));
+          dyn_[lane_mask_dst] = dyn_[lane_mask_dst + 1] = true;
+          return true;
+        }
         line(std::format("vcc = {};", e));
         return true;
       }
@@ -2660,7 +2674,41 @@ class Translator {
       if (wide && dst + 1 < 106) dyn_[dst + 1] = false;
       return true;
     }
-    if (wide) return fail("64-bit operation on a GPU-side SGPR");
+    if (wide) {
+      // Lane masks (per-lane compares into SGPR pairs, all ones or zero):
+      // bitwise operations half by half.
+      if (dst + 1 >= 106) return fail("64-bit operation on a GPU-side SGPR");
+      const auto half = [&](uint32_t r, uint32_t h, std::string& e) {
+        if (r < 105 && dyn_[r + h]) return e = std::format("sd{}", r + h), true;
+        if (r == kVccLo) return e = "(vcc ? 0xffffffffu : 0u)", true;
+        if (r == 128) return e = "0u", true;
+        if (r == 193) return e = "0xffffffffu", true;
+        if (r < 105 && !dyn_[r] && !dyn_[r + 1]) return src(r + h, insn, e);
+        return false;
+      };
+      std::string lines;
+      for (uint32_t h = 0; h < 2; ++h) {
+        std::string a, b;
+        if (!half(srcs[0], h, a) || (count > 1 && !half(srcs[1], h, b)))
+          return fail("64-bit operation on a GPU-side SGPR");
+        std::string e;
+        if (n == "s_mov_b64") e = a;
+        else if (n == "s_not_b64") e = std::format("~{}", a);
+        else if (n == "s_and_b64") e = std::format("{} & {}", a, b);
+        else if (n == "s_or_b64") e = std::format("{} | {}", a, b);
+        else if (n == "s_xor_b64") e = std::format("{} ^ {}", a, b);
+        else if (n == "s_andn2_b64") e = std::format("{} & ~{}", a, b);
+        else if (n == "s_orn2_b64") e = std::format("{} | ~{}", a, b);
+        else if (n == "s_nand_b64") e = std::format("~({} & {})", a, b);
+        else if (n == "s_nor_b64") e = std::format("~({} | {})", a, b);
+        else if (n == "s_xnor_b64") e = std::format("~({} ^ {})", a, b);
+        else return fail("64-bit operation on a GPU-side SGPR");
+        lines += std::format("uint sdt{} = {}; ", h, e);
+      }
+      line("{ " + lines + std::format("sd{} = sdt0; sd{} = sdt1; }}", dst, dst + 1));
+      dyn_[dst] = dyn_[dst + 1] = true;
+      return true;
+    }
     std::string a, b;
     if (!src(srcs[0], insn, a) || (count > 1 && !src(srcs[1], insn, b))) return false;
     std::string e;

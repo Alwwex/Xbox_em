@@ -1,5 +1,7 @@
 #include "platform/memory.h"
 
+#include "platform/crash.h"
+
 #include "platform/page_tracker.h"
 
 #if defined(_WIN32)
@@ -72,6 +74,8 @@ bool safe_write(uint64_t address, const void* data, size_t size) {
 
 void* map_guest(size_t size, size_t alignment, Prot prot) { return map_anywhere(size, alignment, prot); }
 bool in_guest_arena(uint64_t) { return false; }
+
+bool safe_read_syscall(uint64_t address, void* out, size_t size) { return safe_read(address, out, size); }
 
 bool safe_read(uint64_t address, void* out, size_t size) {
   SIZE_T done = 0;
@@ -327,10 +331,15 @@ bool safe_write(uint64_t address, const void* data, size_t size) {
   return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
 }
 
-bool safe_read(uint64_t address, void* out, size_t size) {
+bool safe_read_syscall(uint64_t address, void* out, size_t size) {
   iovec local{out, size};
   iovec remote{reinterpret_cast<void*>(address), size};
   return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
+}
+
+bool safe_read(uint64_t address, void* out, size_t size) {
+  if (const int r = guarded_read(out, reinterpret_cast<const void*>(address), size); r >= 0) return r == 1;
+  return safe_read_syscall(address, out, size);
 }
 
 #endif

@@ -78,6 +78,7 @@ bool Core::init(std::string& reason) {
       physical_ = d;
       device_name_ = props.deviceName;
       max_allocations_ = props.limits.maxMemoryAllocationCount;
+      timestamp_period_ = props.limits.timestampPeriod;
     }
   }
   if (!physical_) {

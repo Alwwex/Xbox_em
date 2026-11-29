@@ -164,6 +164,29 @@ void report_wall(double seconds) {
     for (auto& [k, c] : by_stack) v.emplace_back(c, &k);
     std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
     text += std::format("\n  {}({}): {} samples", thread_name(tid), tid, totals[tid]);
+    // Where the thread was, by the module of the interrupted code and the
+    // first frame of this program below it (guest code has no module).
+    std::map<std::string, uint32_t> by_where;
+    for (auto& [k, c] : by_stack) {
+      std::string leaf = k.empty() ? "?" : describe_frame(k[0]);
+      leaf = leaf.substr(0, leaf.find_first_of("+!"));
+      if (leaf.starts_with("0x")) leaf = "guest";
+      std::string own;
+      int owned = 0;
+      for (void* f : k) {
+        const std::string d = describe_frame(f);
+        if (!d.starts_with("xbem+")) continue;
+        own += (owned ? " < " : "") + d;
+        if (++owned == 2) break;
+      }
+      by_where[leaf + (own.empty() ? "" : " < " + own)] += c;
+    }
+    std::vector<std::pair<uint32_t, std::string>> where;
+    for (auto& [w, c] : by_where) where.emplace_back(c, w);
+    std::sort(where.rbegin(), where.rend());
+    text += "\n    by place:";
+    for (size_t i = 0; i < where.size() && i < 24; ++i)
+      text += std::format(" [{:.1f}% {}]", 100.0 * where[i].first / totals[tid], where[i].second);
     for (size_t i = 0; i < v.size() && i < 8; ++i) {
       text += std::format("\n    {:5.1f}%", 100.0 * v[i].first / totals[tid]);
       for (void* f : *v[i].second) text += " < " + describe_frame(f);

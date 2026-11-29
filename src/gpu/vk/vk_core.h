@@ -69,6 +69,10 @@ namespace xbem::gpu::vk {
   X(vkCreateDescriptorPool)                      \
   X(vkAllocateDescriptorSets)                    \
   X(vkUpdateDescriptorSets)                      \
+  X(vkCreateQueryPool)                           \
+  X(vkCmdResetQueryPool)                         \
+  X(vkCmdWriteTimestamp)                         \
+  X(vkGetQueryPoolResults)                       \
   X(vkCmdPipelineBarrier)                        \
   X(vkCmdCopyBufferToImage)                      \
   X(vkCmdCopyImageToBuffer)                      \
@@ -138,6 +142,7 @@ class Core {
                      VkImageUsageFlags usage);
   bool format_supported(VkFormat format, VkFormatFeatureFlags features) const;
   uint32_t max_allocations() const { return max_allocations_; }
+  float timestamp_period() const { return timestamp_period_; }  // ns per timestamp tick
 
  private:
   uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags flags) const;
@@ -149,6 +154,7 @@ class Core {
   VkQueue queue_ = VK_NULL_HANDLE;
   uint32_t queue_family_ = 0;
   uint32_t max_allocations_ = 0;
+  float timestamp_period_ = 1.0f;
   VkPhysicalDeviceMemoryProperties memory_{};
   std::string device_name_;
 };

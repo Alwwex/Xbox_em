@@ -21,6 +21,7 @@ void refresh_watchpoint_views() {}
 void set_watchpoint_log_writes(int) {}
 bool overlaps_watched_page(uint64_t, uint64_t) { return false; }
 void unregister_dump_thread() {}
+int guarded_read(void*, const void*, size_t) { return -1; }
 }  // namespace xbem::platform
 
 #else
@@ -32,6 +33,7 @@ void unregister_dump_thread() {}
 #include <fcntl.h>
 #include <sched.h>
 #include <dlfcn.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -130,7 +132,7 @@ bool preceded_by_call(uint64_t ret) {
   uint8_t b[7];
   // The 7 bytes can start before a mapped image (a "return address" equal to
   // the image base): read them without faulting.
-  if (ret < 0x10007 || !safe_read(ret - 7, b, 7)) return false;
+  if (ret < 0x10007 || !safe_read_syscall(ret - 7, b, 7)) return false;
   if (b[2] == 0xE8) return true;                                       // call rel32
   if (b[1] == 0xFF && (b[2] & 0x38) == 0x10 && (b[2] & 0xC7) == 0x05) return true;  // call [rip+disp32]
   if (b[5] == 0xFF && (b[6] & 0xF8) == 0xD0) return true;              // call reg
@@ -167,7 +169,7 @@ void dump_one(const DumpSlot& slot, void* ctx_raw) {
     // A thread blocked in host code runs on another stack than the guest
     // stack's bounds: the range can cross unmapped memory.
     uint64_t v;
-    if (!safe_read(p, &v, 8)) break;
+    if (!safe_read_syscall(p, &v, 8)) break;
     if (v < 0x10000) continue;
     where[0] = 0;
     if (g_describer) g_describer(v, where, sizeof where);
@@ -338,12 +340,12 @@ void print_outermost_frames(const DumpSlot* slot, char* line, size_t line_size, 
   const uint64_t start = top > 0x40000 ? top - 0x40000 : 0;
   for (uint64_t p = std::max<uint64_t>(start, slot->stack_low) & ~7ull; p + 8 <= top; p += 8) {
     uint64_t v;
-    if (!safe_read(p, &v, 8) || v < 0x10000) continue;
+    if (!safe_read_syscall(p, &v, 8) || v < 0x10000) continue;
     where[0] = 0;
     if (g_describer) g_describer(v, where, where_size);
     if (!where[0] || !std::strstr(where, "+0x")) continue;
     uint8_t before[7];
-    if (!safe_read(v - 7, before, 7) || !preceded_by_call(v)) continue;
+    if (!safe_read_syscall(v - 7, before, 7) || !preceded_by_call(v)) continue;
     found[n % 64] = p;  // address of the stack slot
     ++n;
   }
@@ -353,7 +355,7 @@ void print_outermost_frames(const DumpSlot* slot, char* line, size_t line_size, 
   for (int k = first; k < n; ++k) {
     const uint64_t p = found[k % 64];
     uint64_t v;
-    if (!safe_read(p, &v, 8)) continue;
+    if (!safe_read_syscall(p, &v, 8)) continue;
     where[0] = 0;
     if (g_describer) g_describer(v, where, where_size);
     char call[256] = {0};
@@ -667,9 +669,9 @@ bool operand_address(const TraceMemory& m, const uint64_t* gpr, uint64_t& addres
   address = gpr[m.reg] + static_cast<uint64_t>(m.outer);
   if (!m.indirect) return true;
   uint64_t pointer = 0;
-  if (!safe_read(gpr[m.reg] + static_cast<uint64_t>(m.inner), &pointer, 8)) return false;
+  if (!safe_read_syscall(gpr[m.reg] + static_cast<uint64_t>(m.inner), &pointer, 8)) return false;
   for (int i = 0; i < m.levels; ++i)
-    if (!safe_read(pointer + static_cast<uint64_t>(m.deeper[i]), &pointer, 8)) return false;
+    if (!safe_read_syscall(pointer + static_cast<uint64_t>(m.deeper[i]), &pointer, 8)) return false;
   address = pointer + static_cast<uint64_t>(m.outer);
   return true;
 }
@@ -689,7 +691,7 @@ void write_memory_dumps(const Tracepoint& t, const uint64_t* gpr) {
     for (uint32_t off = 0; off < m.length; off += 32) {
       uint8_t bytes[32];
       const uint32_t n = std::min<uint32_t>(32, m.length - off);
-      if (!safe_read(address + off, bytes, n)) {
+      if (!safe_read_syscall(address + off, bytes, n)) {
         std::snprintf(line, sizeof line, "      +%03x: (not readable)\n", off);
         write_str(line);
         break;
@@ -727,7 +729,7 @@ void record_hit(Tracepoint& t, const greg_t* g) {
   h.guest_thread = slot ? slot->guest_id : 0;
   for (int k = 0; k < 16; ++k) h.gpr[k] = static_cast<uint64_t>(g[kUnwindOrder[k]]);
   h.ret = 0;
-  safe_read(h.gpr[4], &h.ret, 8);
+  safe_read_syscall(h.gpr[4], &h.ret, 8);
   h.seq = g_trace_seq.fetch_add(1) + 1;
   if (o.arm_watch >= 0 && !t.armed_watch.exchange(true)) arm_watch_from_hit(t, h, n);
   if (!o.quiet && m > g_trace_skip_hits && m - g_trace_skip_hits <= static_cast<uint64_t>(g_trace_log_hits)) {
@@ -811,7 +813,7 @@ void log_watch_write(Watchpoint& w, const WatchStep& s, const DumpSlot* slot) {
   r.rip = s.rip;
   r.via = s.via;
   std::memcpy(r.before, s.before, shown);
-  safe_read(w.address, r.after, shown);
+  safe_read_syscall(w.address, r.after, shown);
   if (n > static_cast<uint64_t>(g_watch_log_writes)) return;
   char line[700], where[256] = {0}, before[64], after[64], regs[400], via[48] = {0};
   if (g_describer) g_describer(s.rip, where, sizeof where);
@@ -876,7 +878,7 @@ bool handle_watch_fault(siginfo_t* info, ucontext_t* uc) {
   s.rip = static_cast<uint64_t>(g[REG_RIP]);
   if (hit >= 0) {
     for (int k = 0; k < 16; ++k) s.gpr[k] = static_cast<uint64_t>(g[kUnwindOrder[k]]);
-    safe_read(g_watchpoints[hit].address, s.before, std::min<uint32_t>(g_watchpoints[hit].length, 16));
+    safe_read_syscall(g_watchpoints[hit].address, s.before, std::min<uint32_t>(g_watchpoints[hit].length, 16));
   }
   set_page_writable(page, true);
   g[REG_EFL] |= kTrapFlag;
@@ -893,7 +895,7 @@ bool handle_watch_step(ucontext_t* uc) {
     const Watchpoint& w = g_watchpoints[s.watch];
     uint8_t now[16] = {};
     const uint32_t n = std::min<uint32_t>(w.length, 16);
-    safe_read(w.address, now, n);
+    safe_read_syscall(w.address, now, n);
     if (!s.maybe || std::memcmp(now, s.before, n) != 0)
       log_watch_write(g_watchpoints[s.watch], s, slot_of_tid(current_tid()));
   }
@@ -956,7 +958,7 @@ bool arm_reserved_watchpoint(int index, uint64_t address) {
   if (index < 0 || index >= g_watchpoint_count.load()) return false;
   Watchpoint& w = g_watchpoints[index];
   uint8_t probe;
-  if (w.armed.load() || !safe_read(address, &probe, 1) || !safe_read(address + w.length - 1, &probe, 1)) return false;
+  if (w.armed.load() || !safe_read_syscall(address, &probe, 1) || !safe_read_syscall(address + w.length - 1, &probe, 1)) return false;
   w.address = address;
   w.armed.store(true);
   protect_range(address, w.length);
@@ -1002,7 +1004,7 @@ void print_watchpoint_summary() {
     // page lost its protection (remapped, recommitted) or the kernel wrote it.
     uint8_t now[16] = {};
     char now_text[64] = "not readable";
-    if (w.armed.load() && safe_read(w.address, now, shown)) write_bytes(now_text, sizeof now_text, now, shown);
+    if (w.armed.load() && safe_read_syscall(w.address, now, shown)) write_bytes(now_text, sizeof now_text, now, shown);
     if (w.armed.load())
       std::snprintf(line, sizeof line, "  %s at %#llx: %llu writes, now %s%s\n", w.label,
                     static_cast<unsigned long long>(w.address), static_cast<unsigned long long>(w.writes.load()),
@@ -1101,8 +1103,8 @@ constexpr int kBreakpointDetails = 32;
 // A printable ASCII or UTF-16LE string at `address` (at least 4 characters).
 bool read_text(uint64_t address, char* out, size_t out_size) {
   uint8_t raw[192];
-  if (address < 0x10000 || !safe_read(address, raw, sizeof raw)) {
-    if (address < 0x10000 || !safe_read(address, raw, 64)) return false;
+  if (address < 0x10000 || !safe_read_syscall(address, raw, sizeof raw)) {
+    if (address < 0x10000 || !safe_read_syscall(address, raw, 64)) return false;
     std::memset(raw + 64, 0, sizeof raw - 64);
   }
   const auto printable = [](uint8_t c) { return c >= 0x20 && c < 0x7f; };
@@ -1135,7 +1137,7 @@ void write_breakpoint_details(ucontext_t* uc, uint64_t at) {
     }
   // lea r64, [rip+disp32] in the 96 bytes before the int3: REX.W(+R) 8D, ModRM 00 reg 101.
   uint8_t code[96];
-  if (at >= sizeof code && safe_read(at - sizeof code, code, sizeof code)) {
+  if (at >= sizeof code && safe_read_syscall(at - sizeof code, code, sizeof code)) {
     for (size_t p = 0; p + 7 <= sizeof code; ++p) {
       if ((code[p] != 0x48 && code[p] != 0x4C) || code[p + 1] != 0x8D || (code[p + 2] & 0xC7) != 0x05) continue;
       int32_t disp;
@@ -1154,9 +1156,25 @@ void write_breakpoint_details(ucontext_t* uc, uint64_t at) {
     g_backtrace_printer(gpr, at, slot->stack_low, slot->stack_high, 6, &write_str);
 }
 
+std::atomic<bool> g_guarded_ready{false};
+// (volatile, with signal fences around the copy: the compiler knows memcpy
+// does not read it and dropped the store before it)
+thread_local sigjmp_buf* volatile t_guard = nullptr;
+
 void crash_handler(int sig, siginfo_t* info, void* ctx_raw) {
 #if defined(__x86_64__)
   if (sig == SIGSEGV && handle_watch_fault(info, static_cast<ucontext_t*>(ctx_raw))) return;
+  if ((sig == SIGSEGV || sig == SIGBUS) && t_guard) {
+    // guarded_read's copy reached an unreadable page: back to it (the
+    // signal unblocked by hand - the jump buffer does not hold the mask).
+    sigjmp_buf* const back = t_guard;
+    t_guard = nullptr;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, sig);
+    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+    siglongjmp(*back, 1);
+  }
   if (sig == SIGILL && handle_unsupported_instruction(static_cast<ucontext_t*>(ctx_raw))) return;
   if (sig == SIGTRAP && handle_tracepoint_trap(static_cast<ucontext_t*>(ctx_raw))) return;
   if (sig == SIGSEGV) {
@@ -1259,7 +1277,7 @@ void crash_handler(int sig, siginfo_t* info, void* ctx_raw) {
 
   // Code around RIP, for disassembly.
   uint8_t code[48];
-  if (safe_read(rip - 16, code, sizeof code)) {
+  if (safe_read_syscall(rip - 16, code, sizeof code)) {
     char* o = line;
     o += std::snprintf(o, 40, "Code (RIP-16..RIP+32):");
     for (size_t i = 0; i < sizeof code; ++i)
@@ -1275,7 +1293,7 @@ void crash_handler(int sig, siginfo_t* info, void* ctx_raw) {
     if (g_describer) g_describer(rip, probe_where, sizeof probe_where);
     uint64_t ret = 0;
     uint8_t caller[16];
-    if (!probe_where[0] && safe_read(rsp, &ret, 8) && safe_read(ret - 16, caller, 16)) {
+    if (!probe_where[0] && safe_read_syscall(rsp, &ret, 8) && safe_read_syscall(ret - 16, caller, 16)) {
       where[0] = 0;
       if (g_describer) g_describer(ret, where, sizeof where);
       char* o = line;
@@ -1295,14 +1313,14 @@ void crash_handler(int sig, siginfo_t* info, void* ctx_raw) {
     uint8_t probe_byte;
     std::snprintf(line, sizeof line, "Fault code %d (%s); the address is %sreadable now\n", info->si_code,
                   info->si_code == SEGV_MAPERR ? "not mapped" : info->si_code == SEGV_ACCERR ? "protection" : "other",
-                  safe_read(fault, &probe_byte, 1) ? "" : "not ");
+                  safe_read_syscall(fault, &probe_byte, 1) ? "" : "not ");
     write_str(line);
     print_host_mappings_near(fault);
   }
   describe_memory(rsp, where, sizeof where);
   uint64_t probe;
   std::snprintf(line, sizeof line, "Stack pointer: %s%s\n", where,
-                safe_read(rsp, &probe, 8) ? "" : "  ** RSP IS NOT READABLE (stack switched to bad memory?) **");
+                safe_read_syscall(rsp, &probe, 8) ? "" : "  ** RSP IS NOT READABLE (stack switched to bad memory?) **");
   write_str(line);
   if (slot && fault < slot->stack_low && fault + 0x100000 >= slot->stack_low)
     write_str("Looks like a STACK OVERFLOW of this guest thread.\n");
@@ -1331,16 +1349,16 @@ void crash_handler(int sig, siginfo_t* info, void* ctx_raw) {
   write_str("Stack (likely return addresses):\n");
   int shown = 0;
   // After a stack overflow RSP is below the stack: scan from its bottom instead.
-  const uint64_t scan = (!safe_read(rsp, &probe, 8) && slot && rsp < slot->stack_low) ? slot->stack_low : rsp;
+  const uint64_t scan = (!safe_read_syscall(rsp, &probe, 8) && slot && rsp < slot->stack_low) ? slot->stack_low : rsp;
   for (uint64_t p = scan & ~7ull; shown < 16 && p - scan < 0x20000; p += 8) {
     uint64_t v;
-    if (!safe_read(p, &v, 8)) break;
+    if (!safe_read_syscall(p, &v, 8)) break;
     if (v < 0x10000) continue;
     where[0] = 0;
     if (g_describer) g_describer(v, where, sizeof where);
     if (!where[0] || !std::strstr(where, "+0x")) continue;
     uint8_t before[7];
-    if (!safe_read(v - 7, before, 7) || !preceded_by_call(v)) continue;
+    if (!safe_read_syscall(v - 7, before, 7) || !preceded_by_call(v)) continue;
     char call[256] = {0};
     if (g_call_site) g_call_site(v, call, sizeof call);
     std::snprintf(line, sizeof line, "  [%s+0x%05llx] %s%s%s\n", scan == rsp ? "rsp" : "stack bottom",
@@ -1437,7 +1455,7 @@ bool add_watchpoint(uint64_t address, uint32_t length, const char* label) {
   w.length = std::min<uint32_t>(length, 64);
   std::snprintf(w.label, sizeof w.label, "%s", label);
   uint8_t probe;
-  if (!safe_read(address, &probe, 1) || !safe_read(address + w.length - 1, &probe, 1)) return false;
+  if (!safe_read_syscall(address, &probe, 1) || !safe_read_syscall(address + w.length - 1, &probe, 1)) return false;
   w.armed.store(true);
   g_watchpoint_count.store(i + 1);  // published before the first fault can happen
   protect_range(address, w.length);
@@ -1520,6 +1538,19 @@ void install_crash_handler(AddressDescriber describer) {
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigemptyset(&sa.sa_mask);
   for (int sig : {SIGSEGV, SIGILL, SIGFPE, SIGBUS, SIGTRAP}) sigaction(sig, &sa, nullptr);
+  g_guarded_ready = true;
+}
+
+int guarded_read(void* dst, const void* src, size_t size) {
+  if (!g_guarded_ready.load(std::memory_order_relaxed)) return -1;
+  sigjmp_buf back;
+  if (sigsetjmp(back, 0)) return 0;
+  t_guard = &back;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  std::memcpy(dst, src, size);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  t_guard = nullptr;
+  return 1;
 }
 
 void setup_thread_signal_stack() {

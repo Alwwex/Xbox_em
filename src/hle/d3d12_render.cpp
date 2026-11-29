@@ -522,6 +522,80 @@ class Renderer {
     core_.fn().vkBeginCommandBuffer(cmd_, &bi);
     recording_ = true;
     memory_.begin_submission();
+    gpu_profile_start();
+  }
+
+  // XBEM_GPU_PROFILE=1: GPU time per shader, from a timestamp after every
+  // draw and dispatch (each one's time runs from the previous timestamp, so
+  // uploads and clears count to the next draw or dispatch), logged every
+  // ~10 s with the submission statistics.
+  static bool gpu_profile() {
+    static const bool on = [] {
+      const char* e = std::getenv("XBEM_GPU_PROFILE");
+      return e && *e == '1';
+    }();
+    return on;
+  }
+  static constexpr uint32_t kQueries = 16384;
+  VkQueryPool query_pool_ = VK_NULL_HANDLE;
+  uint32_t queries_ = 0;
+  std::vector<uint64_t> query_keys_;
+  struct GpuCost {
+    double ms = 0;
+    uint64_t count = 0;
+    std::string what;
+  };
+  std::unordered_map<uint64_t, GpuCost> gpu_costs_;
+
+  void gpu_profile_start() {
+    queries_ = 0;
+    query_keys_.clear();
+    if (!gpu_profile()) return;
+    const auto& f = core_.fn();
+    if (!query_pool_) {
+      VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+      qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      qi.queryCount = kQueries;
+      if (f.vkCreateQueryPool(core_.device(), &qi, nullptr, &query_pool_) != VK_SUCCESS) return;
+    }
+    f.vkCmdResetQueryPool(cmd_, query_pool_, 0, kQueries);
+    f.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_, 0);
+    queries_ = 1;
+  }
+  template <typename Describe>
+  void gpu_mark(uint64_t key, Describe&& describe) {
+    if (!query_pool_ || !queries_ || queries_ >= kQueries) return;
+    core_.fn().vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_, queries_++);
+    query_keys_.push_back(key);
+    GpuCost& c = gpu_costs_[key];
+    if (c.what.empty()) c.what = describe();
+  }
+  void gpu_profile_collect() {
+    if (queries_ < 2) return;
+    std::vector<uint64_t> ts(queries_);
+    if (core_.fn().vkGetQueryPoolResults(core_.device(), query_pool_, 0, queries_, ts.size() * 8, ts.data(), 8,
+                                         VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+      return;
+    const double ms_per_tick = core_.timestamp_period() / 1e6;
+    for (uint32_t i = 1; i < queries_; ++i) {
+      GpuCost& c = gpu_costs_[query_keys_[i - 1]];
+      c.ms += ts[i] > ts[i - 1] ? static_cast<double>(ts[i] - ts[i - 1]) * ms_per_tick : 0.0;
+      ++c.count;
+    }
+    queries_ = 0;
+  }
+  void gpu_profile_report() {
+    if (gpu_costs_.empty()) return;
+    std::vector<const GpuCost*> v;
+    double total = 0;
+    for (const auto& [k, c] : gpu_costs_) v.push_back(&c), total += c.ms;
+    std::sort(v.begin(), v.end(), [](const GpuCost* a, const GpuCost* b) { return a->ms > b->ms; });
+    std::string text = std::format("GPU time {:.0f} ms in {} shaders; the most:", total, v.size());
+    for (size_t i = 0; i < v.size() && i < 20; ++i)
+      text += std::format("\n  {:7.1f} ms {:5.1f}% {:6} runs  {}", v[i]->ms, 100.0 * v[i]->ms / std::max(total, 1e-9),
+                          v[i]->count, v[i]->what);
+    XBEM_INFO("gpu", "{}", text);
+    gpu_costs_.clear();
   }
 
   // XBEM_CHECK_GPU_WRITES: GPU writes copied back to pages the title also
@@ -555,6 +629,7 @@ class Renderer {
     VkResult r = f.vkQueueSubmit(core_.queue(), 1, &si, fence_);
     if (r == VK_SUCCESS) r = f.vkWaitForFences(core_.device(), 1, &fence_, VK_TRUE, UINT64_MAX);
     f.vkResetFences(core_.device(), 1, &fence_);
+    if (r == VK_SUCCESS) gpu_profile_collect();
     // A submission that takes long or loses the device (a shader that hangs
     // the GPU): name the compute shaders it ran.
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
@@ -617,6 +692,7 @@ class Renderer {
                 glslang_runs_.load(), glslang_us_.load() / 1000, pipelines_created_.load(), pipeline_us_.load() / 1000,
                 graphics_pipelines_.load(), graphics_pipeline_us_.load() / 1000);
       save_pipeline_cache();
+      gpu_profile_report();
       flushes_for_gpu_output_ = 0;
       gpu_wait_us_ = gpu_submissions_ = 0;
       stats_since_ = now;
@@ -2185,6 +2261,13 @@ public:
     }
     // Without a pixel shader: a depth-only draw (needs a depth target).
     if (p->ps_code.empty() && !state_.depth) return skip("pipeline without a pixel shader, no depth target");
+    // Development: XBEM_SKIP_PS=<hash> skips the draws of one pixel shader (to
+    // measure what it costs).
+    static const uint64_t skip_ps = [] {
+      const char* e = std::getenv("XBEM_SKIP_PS");
+      return e ? std::strtoull(e, nullptr, 16) : 0ull;
+    }();
+    if (skip_ps && p->ps_hash == skip_ps) return skip("XBEM_SKIP_PS");
     ShaderEntry* vs = shader(p->vs_code, p->vs_hash, gpu::ShaderStage::Vertex);
     ShaderEntry* ps = p->ps_code.empty() ? nullptr : shader(p->ps_code, p->ps_hash, gpu::ShaderStage::Pixel);
     const int vs_state = vs->state.load(std::memory_order_acquire);
@@ -2352,6 +2435,10 @@ public:
       } else {
         f.vkCmdDraw(cmd_, count, n, 0, start_instance + first);
       }
+      gpu_mark(cost_key, [&] {
+        return std::format("vs {:016x}{} ps {:016x}{}", p->vs_hash, vs->shader.wave ? " (wave)" : "", p->ps_hash,
+                           ps && ps->shader.wave ? " (wave)" : "");
+      });
     }
     frame->rendered = true;
     frame->last_render = ++render_serial_;
@@ -2587,6 +2674,7 @@ public:
     const VkDeviceAddress push[2] = {data, memory_.table_address()};
     f.vkCmdPushConstants(cmd_, compute_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push);
     f.vkCmdDispatch(cmd_, x, y, z);
+    gpu_mark(p->cs_hash, [&] { return std::format("cs {:016x}{}", p->cs_hash, cs->shader.wave ? " (wave)" : ""); });
     submitted_cs_.insert(p->cs_hash);
     ++submitted_dispatches_;
     full_barrier();

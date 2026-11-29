@@ -73,7 +73,7 @@ void describe_memory_for_reports(uint64_t address, char* out, size_t out_size) {
   }
   if (hle::describe_xmem_allocation(address, out, out_size)) return;
   uint64_t magic = 0;
-  if ((address & 7) == 0 && platform::safe_read(address + 8, &magic, 8) && magic == hle::kProbeMagic) {
+  if ((address & 7) == 0 && platform::safe_read_syscall(address + 8, &magic, 8) && magic == hle::kProbeMagic) {
     const auto* o = reinterpret_cast<const hle::ProbeObject*>(address);
     std::snprintf(out, out_size, "emulator probe object \"%s\"", o->name.c_str());
   }
@@ -86,7 +86,7 @@ void describe_call_site(uint64_t ret, char* out, size_t out_size) {
   Process* p = Process::current_or_null();
   if (!p) return;
   uint8_t before[6];
-  if (ret < 0x10006 || !platform::safe_read(ret - 6, before, 6)) return;  // may sit at an image's first byte
+  if (ret < 0x10006 || !platform::safe_read_syscall(ret - 6, before, 6)) return;  // may sit at an image's first byte
   const uint8_t* code = before + 6;
   uint64_t target = 0;
   if (code[-6] == 0xFF && code[-5] == 0x15) {
@@ -94,7 +94,7 @@ void describe_call_site(uint64_t ret, char* out, size_t out_size) {
     std::memcpy(&disp, code - 4, 4);
     const uint64_t slot = ret + static_cast<int64_t>(disp);
     if (!p->loader().describe(slot, out, out_size)) return;  // the IAT lives inside the module
-    if (!platform::safe_read(slot, &target, 8)) return;
+    if (!platform::safe_read_syscall(slot, &target, 8)) return;
   } else if (code[-5] == 0xE8) {
     int32_t rel;
     std::memcpy(&rel, code - 4, 4);
@@ -125,12 +125,12 @@ bool primary_function_of(uint64_t pc, uint64_t* begin_rva, uint64_t* end_rva, ui
   *frame_register = 0;
   for (int depth = 0; depth < 32; ++depth) {
     uint8_t head[4];
-    if (!platform::safe_read(base + fn->UnwindData, head, 4)) break;
+    if (!platform::safe_read_syscall(base + fn->UnwindData, head, 4)) break;
     if (depth == 0) *frame_register = head[3] & 0x0F;
     if (!((head[0] >> 3) & seh::kUnwFlagChainInfo)) break;
     const uint64_t chained = base + fn->UnwindData + 4 + ((head[2] + 1u) & ~1u) * 2;
     uint32_t words[3];
-    if (!platform::safe_read(chained, words, sizeof words)) break;
+    if (!platform::safe_read_syscall(chained, words, sizeof words)) break;
     static thread_local seh::RuntimeFunction primary;
     primary = {words[0], words[1], words[2]};
     fn = &primary;
