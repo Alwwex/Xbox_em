@@ -8,6 +8,7 @@
 #include <cstring>
 #include <format>
 #include <map>
+#include <optional>
 #include <set>
 #include <string_view>
 
@@ -289,7 +290,161 @@ class Translator {
       }
       if (target <= insns[k].pc) {
         index_ = k;
-        return fail("loop (backward branch)");
+        if (!lane_loop(k, target)) return false;
+        leaders.insert(target);
+        if (k + 1 < insns.size()) leaders.insert(insns[k + 1].pc);
+        continue;
+      }
+      static const bool vcc_skips = [] {
+        const char* e = std::getenv("XBEM_LANE_VCC");  // 0: no vcc branches per lane (wave mode)
+        return !e || *e != '0';
+      }();
+      if (const std::string_view br = name_of(insns[k].insn); br == "s_cbranch_vccz" || br == "s_cbranch_vccnz") {
+        if (!vcc_skips) {
+          index_ = k;
+          return fail("vcc branch (XBEM_LANE_VCC=0)");
+        }
+        // A branch on vcc of the whole wave: the scalar run falls through,
+        // and the code it jumps over runs when the subgroup's vcc says so
+        // (exact for wave32); with an else part (the jumped-over code ends
+        // with s_branch past the target) that runs otherwise, the CPU going
+        // through both. Only when that code is self-contained: no scalar
+        // results the code after it reads, no other branch out of it.
+        std::set<uint32_t> writes;
+        uint32_t end = target;
+        const auto region_ok = [&](uint32_t first, uint32_t until, bool allow_else) -> bool {
+          for (uint32_t i = first; i < insns.size() && insns[i].pc < until; ++i) {
+            const rdna2::Instruction& b = insns[i].insn;
+            const std::string_view bn = name_of(b);
+            if (is_branch(b)) {
+              const uint32_t t = branch_target(insns[i]);
+              if (allow_else && bn == "s_branch" && i + 1 < insns.size() && insns[i + 1].pc == until && t > until) {
+                end = t;
+                continue;
+              }
+              if (t <= insns[i].pc || t > until) return fail("vcc branch over a branch out of its code");
+              continue;
+            }
+            if (!is_scalar(b.format)) continue;
+            if (bn == "s_waitcnt" || bn == "s_waitcnt_vscnt" || bn == "s_waitcnt_lgkmcnt" || bn == "s_waitcnt_vmcnt" ||
+                bn == "s_waitcnt_expcnt" || bn == "s_nop" || bn == "s_inst_prefetch" || bn == "s_setprio" || bn == "s_clause")
+              continue;
+            // Loads and moves (no scc) run on the CPU anyway: fine while
+            // later code does not read what they wrote.
+            if (b.format == Format::Sopc) {  // (scc only)
+              writes.insert(kScc);
+              continue;
+            }
+            static const std::set<std::string_view> kAlu = {
+                "s_add_u32", "s_sub_u32", "s_add_i32", "s_sub_i32", "s_mul_i32", "s_lshl_b32", "s_lshr_b32",
+                "s_ashr_i32", "s_and_b32", "s_or_b32", "s_xor_b32", "s_andn2_b32", "s_min_u32", "s_max_u32",
+                "s_min_i32", "s_max_i32", "s_bfe_u32", "s_bfe_i32", "s_lshl1_add_u32", "s_lshl2_add_u32",
+                "s_lshl3_add_u32", "s_lshl4_add_u32", "s_addk_i32", "s_mulk_i32", "s_mul_hi_u32", "s_not_b32",
+                "s_bfm_b32"};
+            const bool alu = kAlu.count(bn) != 0;
+            // Lane mask operations (exec for WQM and back, saveexec): code
+            // on the GPU, skipped with the rest.
+            static const std::set<std::string_view> kMask = {
+                "s_mov_b64", "s_and_b64", "s_or_b64", "s_xor_b64", "s_andn2_b64", "s_orn2_b64", "s_wqm_b64",
+                "s_and_saveexec_b64", "s_or_saveexec_b64", "s_andn2_saveexec_b64", "s_andn1_saveexec_b64",
+                "s_and_saveexec_b32", "s_mov_b32", "s_and_b32", "s_or_b32", "s_andn2_b32", "s_wqm_b32"};
+            if (kMask.count(bn)) {
+              const auto refs = sgpr_refs(insns[i]);
+              const std::string text = rdna2::disassemble(b, insns[i].pc);
+              if (!refs.empty() && refs.front().second && text.find(" exec") != std::string::npos &&
+                  text.find(" exec") == text.find(' ')) {
+                if (bn.find("saveexec") != std::string_view::npos || !starts(bn, "s_mov")) writes.insert(kScc);
+                continue;  // (into exec)
+              }
+              if (bn.find("saveexec") != std::string_view::npos && !refs.empty() && !refs.front().first.empty()) {
+                writes.insert(refs.front().first.begin(), refs.front().first.end());
+                writes.insert(kScc);
+                continue;
+              }
+            }
+            if (alu || starts(bn, "s_load_") || starts(bn, "s_buffer_load_") || bn == "s_mov_b32" || bn == "s_mov_b64" ||
+                bn == "s_movk_i32") {
+              const auto refs = sgpr_refs(insns[i]);
+              if (refs.empty() || refs.front().second || refs.front().first.empty())
+                return fail(std::format("vcc branch over scalar code ({})", bn));
+              writes.insert(refs.front().first.begin(), refs.front().first.end());
+              if (alu && bn != "s_mul_i32" && bn != "s_mulk_i32" && bn != "s_mul_hi_u32" && bn != "s_bfm_b32")
+                writes.insert(kScc);
+              continue;
+            }
+            return fail(std::format("vcc branch over scalar code ({})", bn));
+          }
+          return true;
+        };
+        // Linear scan from pc `from` (no loops): a read of a written SGPR
+        // before it is written again.
+        const auto unread_from = [&](uint32_t from, std::set<uint32_t> live, bool sgprs) -> bool {
+          if (!sgprs) live = live.count(kScc) ? std::set<uint32_t>{kScc} : std::set<uint32_t>{};
+          for (uint32_t i = 0; i < insns.size() && !live.empty(); ++i) {
+            if (insns[i].pc < from) continue;
+            const auto refs = sgpr_refs(insns[i]);
+            const Format f = insns[i].insn.format;
+            const bool scalar = is_scalar(f) && f != Format::Sopc && f != Format::Sopp;  // (the first operand is written)
+            for (size_t o = scalar ? 1 : 0; o < refs.size(); ++o)
+              for (uint32_t g : refs[o].first)
+                if (live.count(g)) return fail(std::format("vcc branch over code whose s{} is read after it", g));
+            if (live.count(kScc)) {
+              const std::string_view n = name_of(insns[i].insn);
+              if (starts(n, "s_cbranch_scc") || starts(n, "s_cselect") || starts(n, "s_cmov") || n == "s_addc_u32" ||
+                  n == "s_subb_u32")
+                return fail("vcc branch over code whose scc is read after it");
+              if (f == Format::Sopc || (f == Format::Sop2 && !starts(n, "s_cselect") && !starts(n, "s_mul")))
+                live.erase(kScc);
+            }
+            if (scalar && !refs.empty())
+              for (uint32_t g : refs.front().first) live.erase(g);
+          }
+          return true;
+        };
+        index_ = k;
+        if (!region_ok(k + 1, target, true)) return false;
+        Skip skip{insns[k].pc, target, target, k, ~0u, 0, {}, {}, br == "s_cbranch_vccnz"};
+        uint32_t t = k + 1;
+        while (t < insns.size() && insns[t].pc < target) ++t;
+        if (end != target) {
+          // (then: k + 1 .. the s_branch; else: target .. end)
+          const std::set<uint32_t> then_writes = writes;
+          writes.clear();
+          if (!region_ok(t, end, false)) return false;
+          skip.else_writes = writes;
+          {
+            TranslatedShader::Restore rs{k + 1, t, {}};
+            for (uint32_t g : then_writes) rs.sgprs.push_back(g);
+            out_.restores.push_back(std::move(rs));
+          }
+          writes.insert(then_writes.begin(), then_writes.end());
+          insns[t - 1].insn.name = "s_nop";  // the CPU goes through the else part too
+          insns[t - 1].insn.format = Format::Sopp;
+          skip.then_end = t - 1;
+          skip.else_to = end;
+          leaders.insert(end);
+        }
+        // SGPRs read after the code: chosen on the GPU (merge, in run()).
+        if (!unread_from(end, writes, false)) return false;
+        uint32_t m = t;
+        while (m < insns.size() && insns[m].pc < end) ++m;
+        skip.merge = m;
+        // Only the SGPRs read after the code live on the GPU (the code
+        // itself sees the scalar run's values of its own path).
+        std::set<uint32_t> live = writes, read_after;
+        for (uint32_t i = m; i < insns.size() && !live.empty(); ++i) {
+          const auto refs = sgpr_refs(insns[i]);
+          const Format f = insns[i].insn.format;
+          const bool wr = is_scalar(f) && f != Format::Sopc && f != Format::Sopp;
+          for (size_t o = wr ? 1 : 0; o < refs.size(); ++o)
+            for (uint32_t g : refs[o].first)
+              if (live.count(g)) read_after.insert(g), live.erase(g);
+          if (wr && !refs.empty())
+            for (uint32_t g : refs.front().first) live.erase(g);
+        }
+        for (uint32_t g : read_after)
+          if (g < 106) skip.writes.push_back(g);
+        skips_.push_back(std::move(skip));
       }
       leaders.insert(target);
       if (k + 1 < insns.size()) leaders.insert(insns[k + 1].pc);
@@ -304,6 +459,116 @@ class Translator {
     if (blocks_ > 32 * kBlockWords) return fail(std::format("more than {} basic blocks", 32 * kBlockWords));
     last_leader_pc_ = *leaders.rbegin();
     return true;
+  }
+
+  // A uniform loop (backward s_cbranch_scc0/1 at k to pc `target`) per
+  // lane: a GLSL loop; the SGPRs it writes live on the GPU from its head on
+  // (their values at the first arrival from the scalar run), scc of its
+  // compares too (sccg) - the loop ends on the GPU. Branches in it stay
+  // inside; the scalar run's decisions there must not change between
+  // iterations (they read no SGPR the loop writes - those are GPU-side).
+  bool lane_loop(uint32_t k, uint32_t target) {
+    static const bool enabled = [] {
+      const char* e = std::getenv("XBEM_LANE_LOOPS");  // 0: loops make the shader wave mode
+      return !e || *e != '0';
+    }();
+    auto& insns = out_.program.instructions;
+    const std::string_view br = name_of(insns[k].insn);
+    if (!enabled) return fail("loop (backward branch)");
+    if (br != "s_cbranch_scc0" && br != "s_cbranch_scc1") return fail("loop (backward branch)");
+    uint32_t h = 0;
+    while (h < k && insns[h].pc < target) ++h;
+    if (h >= k || insns[h].pc != target) return fail("loop head");
+    for (const Loop& l : loops_)
+      if (!(l.k < h || l.h > k)) return fail("nested loops");
+    Loop loop{h, k, br == "s_cbranch_scc1", {}};
+    std::set<uint32_t> writes;
+    for (uint32_t i = h; i < k; ++i) {
+      const rdna2::Instruction& b = insns[i].insn;
+      const std::string_view bn = name_of(b);
+      if (bn == "s_endpgm") return fail("loop with s_endpgm");
+      if (is_branch(b)) {
+        const uint32_t t = branch_target(insns[i]);
+        if (t <= insns[i].pc || t > insns[k].pc) return fail("loop with a branch out of it");
+        continue;
+      }
+      if (!is_scalar(b.format) || b.format == Format::Sopc || b.format == Format::Sopp) continue;
+      const auto refs = sgpr_refs(insns[i]);
+      if (!refs.empty()) writes.insert(refs.front().first.begin(), refs.front().first.end());
+    }
+    for (uint32_t g : writes)
+      if (g < 106) loop.writes.push_back(g);
+    loops_.push_back(std::move(loop));
+    out_.fall_through.push_back(k);
+    return true;
+  }
+  struct Loop {
+    uint32_t h, k;  // first and last (the backward branch) instruction
+    bool scc1;      // loops while scc is 1
+    std::vector<uint32_t> writes;
+  };
+  std::vector<Loop> loops_;
+  const Loop* loop_at(uint32_t idx) const {
+    for (const Loop& l : loops_)
+      if (idx >= l.h && idx <= l.k) return &l;
+    return nullptr;
+  }
+
+  // Inside the code of a vcc branch, the SGPRs it writes live on the GPU
+  // (skipped code leaves them as they were): values the scalar run computes
+  // are taken from it after the instruction.
+  bool forced_gpu(uint32_t g) const {
+    if (const Loop* l = loop_at(index_); l && std::find(l->writes.begin(), l->writes.end(), g) != l->writes.end())
+      return true;
+    for (const Skip& sk : skips_)
+      if (index_ > sk.k && index_ < sk.merge && std::find(sk.writes.begin(), sk.writes.end(), g) != sk.writes.end())
+        return true;
+    return false;
+  }
+  void capture_after(uint32_t first, uint32_t n) {
+    const uint32_t saved = index_;
+    index_ = saved + 1;
+    for (uint32_t g = first; g < first + n && g < 106; ++g) {
+      line(std::format("sd{} = D({}u);", g, add_slot(SlotKind::Sgpr, g, 1)));
+      dyn_[g] = true;
+      mask_[g] = false;
+    }
+    index_ = saved;
+  }
+
+  // Where the paths of vcc branches meet (instruction k): the SGPRs their
+  // code wrote, as the path the GPU took left them (the scalar run went
+  // through all paths: values before the code, at the end of the then
+  // part, at the end).
+  bool merge_skips(uint32_t) { return true; }  // (the GPU copies already hold the path taken)
+
+  // The SGPRs each operand of an instruction names, from its disassembly
+  // (front: the first operand); `second`: the operand is a special register
+  // (vcc, exec, m0).
+  static std::vector<std::pair<std::vector<uint32_t>, bool>> sgpr_refs(const DecodedInstruction& d) {
+    std::vector<std::pair<std::vector<uint32_t>, bool>> out;
+    const std::string text = rdna2::disassemble(d.insn, d.pc);
+    const size_t sp = text.find(' ');
+    if (sp == std::string::npos) return out;
+    std::string_view rest(text);
+    rest.remove_prefix(sp + 1);
+    while (!rest.empty()) {
+      const size_t comma = rest.find(", ");
+      std::string_view op = rest.substr(0, comma);
+      rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 2);
+      while (!op.empty() && (op.front() == '-' || op.front() == '|')) op.remove_prefix(1);
+      std::vector<uint32_t> regs;
+      const bool special = op.starts_with("vcc") || op.starts_with("exec") || op.starts_with("m0");
+      if (op.size() > 1 && op[0] == 's' && op[1] == '[') {
+        unsigned a = 0, b = 0;
+        if (std::sscanf(std::string(op).c_str(), "s[%u:%u]", &a, &b) == 2)
+          for (unsigned g = a; g <= b; ++g) regs.push_back(g);
+      } else if (op.size() > 1 && op[0] == 's' && op[1] >= '0' && op[1] <= '9') {
+        regs.push_back(static_cast<uint32_t>(std::strtoul(std::string(op.substr(1)).c_str(), nullptr, 10)));
+      }
+      out.push_back({regs, special});
+    }
+    return out;
   }
 
   // Is the backward branch at instruction k (to pc `target`) the end of a
@@ -355,6 +620,8 @@ class Translator {
     wave64_ = false;
     if (!split_blocks()) return false;
     uint32_t mask_slot = 0, open_block = ~0u;
+    const auto preds = block_preds();
+    std::vector<std::optional<SgprState>> exits(blocks_);
     if (blocks_ > 1) {
       index_ = 0;
       mask_slot = add_slot(SlotKind::Blocks, 0, (blocks_ + 31) / 32);
@@ -365,16 +632,119 @@ class Translator {
       if (blocks_ > 1 && out_.program.block_of[k] != open_block) {
         close_guard();
         if (open_block != ~0u) line("}");
+        if (open_block != ~0u) exits[open_block] = SgprState{dyn_, mask_, poison_};
+        {
+          // This block's SGPR kinds: those of the blocks that reach it.
+          const uint32_t b = out_.program.block_of[k];
+          bool first = true;
+          // SGPRs GPU-side on some paths and the scalar run's on others:
+          // GPU-side here, from the path the run took (a pred with this
+          // block its only successor: it ran when its block bit is set).
+          std::array<bool, 106> any_dyn{}, any_cpu{}, bad{};
+          for (uint32_t p : preds[b]) {
+            if (!exits[p]) continue;
+            for (uint32_t g = 0; g < 106; ++g) {
+              const SgprState& e = *exits[p];
+              if (e.poison[g]) bad[g] = true;
+              else if (e.dyn[g]) any_dyn[g] = true, bad[g] = bad[g] || e.mask[g];
+              else {
+                any_cpu[g] = true;
+                if (succs_[p] != 1) bad[g] = true;
+              }
+            }
+          }
+          materialize_.clear();
+          for (uint32_t g = 0; g < 106; ++g)
+            if (any_dyn[g] && any_cpu[g] && !bad[g]) {
+              for (uint32_t p : preds[b])
+                if (exits[p] && !exits[p]->dyn[g]) materialize_.push_back({g, p});
+            }
+          for (uint32_t p : preds[b]) {
+            if (!exits[p]) continue;
+            const SgprState& e = *exits[p];
+            if (first) {
+              dyn_ = e.dyn, mask_ = e.mask, poison_ = e.poison;
+              first = false;
+              continue;
+            }
+            for (uint32_t g = 0; g < 106; ++g) {
+              if (e.poison[g] || e.dyn[g] != dyn_[g] || (dyn_[g] && e.mask[g] != mask_[g])) {
+                if (!poison_[g] && std::getenv("XBEM_POISON_DEBUG"))
+                  std::fprintf(stderr, "poison s%u at +%#x: pred block %u dyn %d/%d\n", g, out_.program.instructions[k].pc, p,
+                               int(e.dyn[g]), int(dyn_[g]));
+                poison_[g] = true;
+              }
+            }
+          }
+        }
+        for (const Loop& l : loops_)
+          if (l.k + 1 == k) line("}  // loop");
+        for (const Loop& l : loops_)
+          if (l.h == k) {
+            // Entry values of the SGPRs the loop writes (first arrival).
+            for (uint32_t g : l.writes)
+              if (!dyn_[g]) {
+                const uint32_t slot = add_slot(SlotKind::Sgpr, g, 1);
+                out_.slots.back().first_visit = true;
+                line(std::format("sd{} = D({}u);", g, slot));
+                dyn_[g] = true;
+                mask_[g] = false;
+              }
+            line("for (uint it = 0u; it < 65536u; ++it) {");
+          }
         open_block = out_.program.block_of[k];
-        line(std::format("if ((D({}) & {:#x}u) != 0u) {{", mask_slot + open_block / 32, 1u << (open_block % 32)));
+        std::string extra;
+        for (size_t i = 0; i < skips_.size(); ++i)
+          if (const uint32_t pc = out_.program.instructions[k].pc; pc > skips_[i].from && pc < skips_[i].to)
+            extra += std::format(" && !skip{}", i);
+          else if (pc >= skips_[i].to && pc < skips_[i].else_to)
+            extra += std::format(" && skip{}", i);
+        line(std::format("if ((D({}) & {:#x}u) != 0u{}) {{", mask_slot + open_block / 32, 1u << (open_block % 32), extra));
+        if (!materialize_.empty()) {
+          for (const auto& [g, p] : materialize_) poison_[g] = false;
+          for (const auto& [g, p] : materialize_) {
+            const uint32_t slot = add_slot(SlotKind::Sgpr, g, 1);  // (as the run arrives here)
+            line(std::format("if ((D({}) & {:#x}u) != 0u) sd{} = D({}u);", mask_slot + p / 32, 1u << (p % 32), g, slot));
+          }
+          for (const auto& [g, p] : materialize_) dyn_[g] = true, mask_[g] = false, poison_[g] = false;
+          materialize_.clear();
+        }
+        if (!merge_skips(k)) return false;
       }
       if (is_scalar(insn.format)) {
+        if (const Loop* l = loop_at(k); l && l->k == k) {
+          if (!scc_dyn_ || !sccg_valid_) return fail("loop condition not from the loop's SGPRs");
+          close_guard();
+          line(l->scc1 ? "if (!sccg) break;" : "if (sccg) break;");
+          continue;
+        }
+        for (size_t i = 0; i < skips_.size(); ++i)
+          if (skips_[i].k == k)
+            for (uint32_t g : skips_[i].writes)
+              if (!dyn_[g]) {
+                close_guard();
+                line(std::format("sd{} = D({}u);", g, add_slot(SlotKind::Sgpr, g, 1)));
+                dyn_[g] = true;
+                mask_[g] = false;
+              }
+        for (size_t i = 0; i < skips_.size(); ++i)
+          if (skips_[i].k == k) {
+            close_guard();
+            line(std::format("skip{} = {}subgroupAny(vcc);", i, skips_[i].nz ? "" : "!"));
+            uses_vote_ = true;
+          }
         if (name_of(insn) == "s_endpgm") {
           if (out_.program.instructions[k].pc >= last_leader_pc_) break;
           continue;  // later blocks are reached by branches
         }
         const size_t at = body_.size();
         if (!scalar_on_gpu(insn)) return false;
+        if (insn.format != Format::Sopc && insn.format != Format::Sopp) {
+          const auto refs = sgpr_refs(out_.program.instructions[k]);
+          if (!refs.empty())
+            for (uint32_t g : refs.front().first)
+              if (g < 106) poison_[g] = false;
+        }
         // (scalar code runs whatever exec is)
         if (guard_open_ && body_.size() > at) body_.insert(at, "  }\n"), guard_open_ = false;
         continue;  // runs on the CPU (unless it reads an SGPR only the GPU knows)
@@ -419,6 +789,9 @@ class Translator {
     }
     close_guard();
     if (open_block != ~0u) line("}");
+    for (const Loop& l : loops_)
+      if (l.k + 1 >= out_.program.instructions.size()) line("}  // loop");
+    if (poison_read_) return fail("an SGPR differs between the paths into a block: " + poison_what_);
     finish();
     return true;
   }
@@ -1528,6 +1901,11 @@ class Translator {
   }
 
   uint32_t add_slot(SlotKind kind, uint32_t sgpr, uint32_t words) {
+    if (!wave_ && kind != SlotKind::Blocks) {
+      const uint32_t n = kind == SlotKind::Sgpr ? 1 : kind == SlotKind::Buffer || kind == SlotKind::Sampler ? 4 : 8;
+      for (uint32_t g = sgpr; g < sgpr + n && g < 106; ++g)
+        if (poison_[g] && !poison_read_) poison_read_ = true, poison_what_ = std::format("s{} at +{:#x}", g, out_.program.instructions[index_].pc);
+    }
     Slot s{kind, index_, sgpr, out_.slot_words};
     out_.slots.push_back(s);
     out_.slot_words += words;
@@ -1579,8 +1957,10 @@ class Translator {
   // Per-lane mode: does [first, first + n) hold an SGPR only the shader
   // knows (a descriptor built from one is used on the GPU, like wave mode's
   // gpu_desc_)?
-  bool gpu_words(uint32_t first, uint32_t n) const {
+  bool gpu_words(uint32_t first, uint32_t n) {
     if (wave_) return false;
+    for (uint32_t k = first; k < first + n && k < 106; ++k)
+      if (poison_[k] && !poison_read_) poison_read_ = true, poison_what_ = std::format("s{} at +{:#x}", k, out_.program.instructions[index_].pc);
     for (uint32_t k = first; k < first + n && k < 106; ++k)
       if (dyn_[k]) return true;
     return false;
@@ -1589,6 +1969,7 @@ class Translator {
   // variable or the value the CPU captured at this instruction.
   std::string sval(uint32_t n) {
     if (wave_) return sreg(n);
+    if (n < 106 && poison_[n] && !poison_read_) poison_read_ = true, poison_what_ = std::format("s{} at +{:#x}", n, out_.program.instructions[index_].pc);
     if (n < 106 && dyn_[n]) return std::format("sd{}", n);
     return std::format("D({}u)", add_slot(SlotKind::Sgpr, n, 1));
   }
@@ -1632,6 +2013,7 @@ class Translator {
       }
     }
     if (s == kVccLo) return e = "(vcc ? 1u : 0u)", true;
+    if (s < 106 && poison_[s] && !poison_read_) poison_read_ = true, poison_what_ = std::format("s{} at +{:#x}", s, out_.program.instructions[index_].pc);
     if (s < 106 && dyn_[s]) return e = std::format("sd{}", s), true;
     if (is_sgpr_operand(s) && s != kNull) {
       // exec: this lane's bit as a mask (all ones until the program changes it).
@@ -2077,6 +2459,9 @@ class Translator {
       return true;
     }
     if (n == "v_mul_lo_u32" || n == "v_mul_lo_i32") return u2("{} * {}");
+    if (n == "v_cvt_pk_u16_u32") return u2("min({}, 0xffffu) | (min({}, 0xffffu) << 16)");
+    if (n == "v_cvt_pk_i16_i32")
+      return u2("(uint(clamp(int({}), -32768, 32767)) & 0xffffu) | (uint(clamp(int({}), -32768, 32767)) << 16)");
     if (n == "v_mul_hi_u32") return u2("uint((uint64_t({}) * uint64_t({})) >> 32)");
     if (n == "v_mul_hi_i32") return u2("uint((int64_t(int({})) * int64_t(int({}))) >> 32)");
     if (n == "v_mul_i32_i24") return u2("uint(bitfieldExtract(int({}), 0, 24) * bitfieldExtract(int({}), 0, 24))");
@@ -2592,7 +2977,7 @@ class Translator {
       for (uint32_t k = 0; k < 4; ++k) line(std::format("{} = 0xffffffffu;", vreg(vdata + k)));
       return true;
     }
-    if (wave_ && (n == "image_store" || n == "image_store_mip")) {
+    if (n == "image_store" || n == "image_store_mip") {
       // UAV writes: storage images by the same dimension.
       if (dim != 1 && dim != 2 && dim != 5) return fail(std::format("image_store dimension {}", dim));
       const std::string img = image_words(SlotKind::Image, srsrc);
@@ -2850,10 +3235,41 @@ class Translator {
           return true;
         }
         if (gpu) return fail("memory load from a GPU-side address");
+        bool forced = false;
+        for (uint32_t k = dst; k < dst + n_dwords && k < 106; ++k) forced |= forced_gpu(k);
+        if (forced) {
+          capture_after(dst, n_dwords);
+          return true;
+        }
         for (uint32_t k = dst; k < dst + n_dwords && k < 106; ++k) dyn_[k] = false;
         return true;
       }
-      default: return true;  // SOPC/SOPP: scc and control flow stay on the CPU
+      case Format::Sopc: {
+        const uint32_t a = w0 & 0xff, b = (w0 >> 8) & 0xff;
+        scc_dyn_ = (a < 106 && dyn_[a]) || (b < 106 && dyn_[b]);
+        if (!scc_dyn_) return true;  // the compare stays on the CPU
+        // A compare of GPU-side values: scc on the GPU too (sccg).
+        std::string x, y;
+        if (!src(a, insn, x) || !src(b, insn, y)) return false;
+        std::string_view op = n.substr(6);  // after "s_cmp_" / "s_bitcmp"
+        std::string e;
+        if (starts(n, "s_bitcmp0_b32")) e = std::format("(({} >> ({} & 31u)) & 1u) == 0u", x, y);
+        else if (starts(n, "s_bitcmp1_b32")) e = std::format("(({} >> ({} & 31u)) & 1u) != 0u", x, y);
+        else if (starts(n, "s_cmp_")) {
+          const bool sgn = op.ends_with("_i32");
+          const std::string_view c = op.substr(0, op.find('_'));
+          const char* o = c == "eq" ? "==" : c == "lg" ? "!=" : c == "gt" ? ">" : c == "ge" ? ">=" : c == "lt" ? "<" : c == "le" ? "<=" : nullptr;
+          if (!o || !(op.ends_with("_i32") || op.ends_with("_u32"))) return fail("scalar compare of a GPU-side SGPR");
+          e = sgn ? std::format("int({}) {} int({})", x, o, y) : std::format("{} {} {}", x, o, y);
+        } else return fail("scalar compare of a GPU-side SGPR");
+        close_guard();
+        line(std::format("sccg = {};", e));
+        uses_sccg_ = sccg_valid_ = true;
+        return true;
+      }
+      default:  // SOPP: control flow stays on the CPU
+        if (scc_dyn_ && starts(n, "s_cbranch_scc")) return fail("branch on a GPU-side scc");
+        return true;
     }
     // Lane masks: exec (`ex`), vcc and the SGPRs that hold masks (saved
     // exec, compares into SGPRs) - evaluated in the shader.
@@ -2870,11 +3286,23 @@ class Translator {
     bool reads_dyn = false;
     for (int k = 0; k < count; ++k)
       if (srcs[k] < 106 && dyn_[srcs[k]]) reads_dyn = true;
+    // scc: most SOP2 write it - from GPU-side values, nowhere (unknown).
+    if (insn.format == Format::Sop2 && !starts(n, "s_cselect") && !starts(n, "s_mul")) {
+      if (reads_dyn) scc_dyn_ = true, sccg_valid_ = false;
+      else scc_dyn_ = false;
+    }
+    if (scc_dyn_ && (n == "s_addc_u32" || n == "s_subb_u32" || starts(n, "s_cmov") ||
+                     (starts(n, "s_cselect") && !sccg_valid_)))
+      return fail("scalar operation on a GPU-side scc");
     if (dst < 106) mask_[dst] = false;
     if (dst + 1 < 106 && n.ends_with("_b64")) mask_[dst + 1] = false;
     if (dst >= 106) return reads_dyn ? fail("GPU-side value into a special register") : true;
     const bool wide = n.ends_with("_b64");
     if (!reads_dyn) {
+      if (forced_gpu(dst) || (wide && forced_gpu(dst + 1))) {
+        capture_after(dst, wide ? 2 : 1);
+        return true;
+      }
       dyn_[dst] = false;
       if (wide && dst + 1 < 106) dyn_[dst + 1] = false;
       return true;
@@ -2941,6 +3369,8 @@ class Translator {
       e = std::format("(({0} >> 16) & 127u) == 0u ? 0u : bitfieldExtract({1}, int({0} & 31u), int(min(({0} >> 16) & 127u, 32u - ({0} & 31u))))", b, a);
     else if (n == "s_bfe_i32")
       e = std::format("(({0} >> 16) & 127u) == 0u ? 0u : uint(bitfieldExtract(int({1}), int({0} & 31u), int(min(({0} >> 16) & 127u, 32u - ({0} & 31u)))))", b, a);
+    else if (n == "s_cselect_b32" && scc_dyn_) e = std::format("(sccg ? {} : {})", a, b);
+    else if (n == "s_cselect_b32") e = std::format("(D({}u) != 0u ? {} : {})", add_slot(SlotKind::Sgpr, kScc, 1), a, b);
     else if (n == "s_addk_i32") e = std::format("{} + {:#x}u", a, static_cast<uint32_t>(static_cast<int16_t>(w0 & 0xffff)));
     else if (n == "s_mulk_i32") e = std::format("{} * {:#x}u", a, static_cast<uint32_t>(static_cast<int16_t>(w0 & 0xffff)));
     else return fail("scalar operation on a GPU-side SGPR");
@@ -2951,6 +3381,14 @@ class Translator {
 
   // A scalar operation on lane masks (per-lane mode): each source as this
   // lane's bit, all ones or zero (both halves of a 64-bit mask alike).
+  // scc of a lane mask operation (result not zero in any lane of the wave):
+  // computed on the GPU inside loops (where it can end them).
+  void mask_scc(const std::string& result) {
+    if (!loop_at(index_)) return;
+    line(std::format("sccg = subgroupAny({} != 0u);", result));
+    scc_dyn_ = sccg_valid_ = uses_sccg_ = uses_vote_ = true;
+  }
+
   bool scalar_mask_op(const rdna2::Instruction& insn, std::string_view n, uint32_t dst, const uint32_t* srcs,
                       int count, bool exec_op) {
     const bool wide = n.ends_with("_b64");
@@ -2990,6 +3428,7 @@ class Translator {
       }
       line(std::format("{{ uint o = ex; ex = {};{} }}", e, save));
       exec_written_ = uses_ex_ = true;
+      mask_scc("ex");
       return true;
     }
     if (n == "s_mov_b32" || n == "s_mov_b64" || n == "s_wqm_b32" || n == "s_wqm_b64") e = a;
@@ -3002,10 +3441,14 @@ class Translator {
     else if (n == "s_nand_b32" || n == "s_nand_b64") e = std::format("~({} & {})", a, b);
     else if (n == "s_nor_b32" || n == "s_nor_b64") e = std::format("~({} | {})", a, b);
     else if (n == "s_xnor_b32" || n == "s_xnor_b64") e = std::format("~({} ^ {})", a, b);
+    else if ((n == "s_cselect_b32" || n == "s_cselect_b64") && !scc_dyn_)
+      e = std::format("(D({}) != 0u ? {} : {})", add_slot(SlotKind::Sgpr, kScc, 1), a, b);  // scc from the scalar run
+    else if (n == "s_cselect_b32" || n == "s_cselect_b64") e = std::format("(sccg ? {} : {})", a, b);
     else return fail("scalar operation on a lane mask");
     if (dst == kExecLo) {
       line(std::format("ex = {};", e));
       exec_written_ = uses_ex_ = true;
+      if (!starts(n, "s_mov") && !starts(n, "s_cselect")) mask_scc("ex");
       return true;
     }
     if (dst == kExecHi) return true;  // (the lane's bit is kept in exec_lo's copy)
@@ -3016,6 +3459,7 @@ class Translator {
     if (dst >= 106) return fail("lane mask into a special register");
     line(std::format("sd{} = {};", dst, e));
     dyn_[dst] = mask_[dst] = true;
+    if (!starts(n, "s_mov") && !starts(n, "s_cselect")) mask_scc(std::format("sd{}", dst));
     if (wide && dst + 1 < 106) {
       line(std::format("sd{} = sd{};", dst + 1, dst));
       dyn_[dst + 1] = mask_[dst + 1] = true;
@@ -3028,12 +3472,16 @@ class Translator {
                     "#extension GL_EXT_buffer_reference : require\n"
                     "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
                     "#extension GL_EXT_nonuniform_qualifier : require\n"
+                    "#extension GL_EXT_shader_image_load_formatted : enable\n"
                     "layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };\n"
                     "%PUSH%"
                     "layout(set = 0, binding = 0) uniform texture2D textures[];\n"
                     "layout(set = 0, binding = 2) uniform texture2DArray textures_a[];\n"
                     "layout(set = 0, binding = 3) uniform texture3D textures_3d[];\n"
                     "layout(set = 0, binding = 1) uniform sampler samplers[];\n"
+                    "layout(set = 0, binding = 4) uniform image2D images[];\n"
+                    "layout(set = 0, binding = 5) uniform image2DArray images_a[];\n"
+                    "layout(set = 0, binding = 6) uniform image3D images_3d[];\n"
                     "uint D(uint i) { return Words(pc.data).w[i]; }\n"
                     "%CMP%"
                     "%MEM%"
@@ -3046,7 +3494,8 @@ class Translator {
     g.replace(g.find("%CMP%"), 5, kCmpDepth);
     g.replace(g.find("%MEM%"), 5, mem::glsl_helpers(false));
     if (uses_quad_) g.insert(g.find('\n') + 1, "#extension GL_KHR_shader_subgroup_quad : require\n");
-    if (uses_subgroup_id_ || uses_quad_) g.insert(g.find('\n') + 1, "#extension GL_KHR_shader_subgroup_basic : require\n");
+    if (uses_vote_) g.insert(g.find('\n') + 1, "#extension GL_KHR_shader_subgroup_vote : require\n");
+    if (uses_subgroup_id_ || uses_quad_ || uses_vote_) g.insert(g.find('\n') + 1, "#extension GL_KHR_shader_subgroup_basic : require\n");
     if (uses_fetch_format_) g += fetch_format_glsl();
     // Push constants: the vertex stage's per-draw words at offset 0, the pixel stage's at 8, the
     // guest memory table at 16.
@@ -3065,6 +3514,8 @@ class Translator {
     }
     g += "void main() {\n  bool vcc = false;\n";
     if (uses_quad_) g += "  uint dppv = 0u;\n";
+    for (size_t i = 0; i < skips_.size(); ++i) g += std::format("  bool skip{} = false;\n", i);
+    if (uses_sccg_) g += "  bool sccg = false;\n";
     if (uses_ex_ || exec_written_) g += "  uint ex = 0xffffffffu;\n";
     const bool kills = exec_written_ && out_.stage == ShaderStage::Pixel && out_.color_targets != 0;
     if (kills) g += "  bool exported = false;\n";
@@ -3100,13 +3551,69 @@ class Translator {
   bool wrote_position_ = false;
   std::set<uint32_t> flat_inputs_;
   std::array<bool, 106> dyn_{};
-  std::array<bool, 106> mask_{};  // per-lane mode: a GPU-side SGPR holding a lane mask (all ones / zero)
+  std::array<bool, 106> mask_{};
+  // Per-lane: SGPRs whose kind (GPU-side or the scalar run's, mask or not)
+  // differs between the paths into a block - reading one fails the
+  // translation (wave mode then).
+  std::array<bool, 106> poison_{};
+  bool poison_read_ = false;
+  std::vector<std::pair<uint32_t, uint32_t>> materialize_;  // (SGPR, pred block) for the block being opened
+  std::string poison_what_;
+  struct SgprState {
+    std::array<bool, 106> dyn, mask, poison;
+  };
+  // Blocks that reach block b (lower index: no back edges).
+  mutable std::vector<uint32_t> succs_;  // per block: how many blocks it reaches
+  std::vector<std::vector<uint32_t>> block_preds() const {
+    const auto& insns = out_.program.instructions;
+    std::vector<std::vector<uint32_t>> preds(blocks_);
+    succs_.assign(blocks_, 0);
+    std::vector<uint32_t> last(blocks_, 0);
+    for (uint32_t k = 0; k < insns.size(); ++k) last[out_.program.block_of[k]] = k;
+    const auto block_at = [&](uint32_t pc) -> int64_t {
+      for (uint32_t k = 0; k < insns.size(); ++k)
+        if (insns[k].pc == pc) return out_.program.block_of[k];
+      return -1;
+    };
+    for (uint32_t b = 0; b < blocks_; ++b) {
+      const uint32_t k = last[b];
+      const rdna2::Instruction& insn = insns[k].insn;
+      const std::string_view n = name_of(insn);
+      bool falls = n != "s_endpgm" && n != "s_branch";
+      for (const Skip& sk : skips_)
+        if (sk.then_end == k) {  // the then part's end goes past the else part
+          falls = false;
+          if (const int64_t t = block_at(sk.else_to); t > static_cast<int64_t>(b)) preds[t].push_back(b), ++succs_[b];
+        }
+      // (the scalar run never takes s_cbranch_execz and always s_cbranch_execnz)
+      if (n == "s_cbranch_execnz") falls = false;
+      if (falls && b + 1 < blocks_) preds[b + 1].push_back(b), ++succs_[b];
+      if (is_branch(insn) && n != "s_cbranch_execz") {
+        if (const int64_t t = block_at(branch_target(insns[k])); t > static_cast<int64_t>(b)) preds[t].push_back(b);
+        ++succs_[b];  // (a backward branch too)
+      }
+    }
+    return preds;
+  }  // per-lane mode: a GPU-side SGPR holding a lane mask (all ones / zero)
   bool exec_written_ = false;     // per-lane mode: the program has changed exec (vector code is guarded)
   bool pairs64_ = false;          // per-lane mode: a wave64 program (lane masks are SGPR pairs)
   bool uses_ex_ = false;
   bool unguarded_ = false;        // the instruction just emitted handles exec itself
   bool guard_open_ = false;       // an `if (ex != 0u) {` is open
-  bool uses_subgroup_id_ = false;  // per-lane: gl_SubgroupInvocationID
+  bool uses_subgroup_id_ = false;
+  bool scc_dyn_ = false;
+  bool uses_sccg_ = false;
+  bool sccg_valid_ = false;  // sccg holds scc (while scc_dyn_)  // per-lane: sccg, scc from a GPU-side compare
+  // Per-lane: code a vcc branch jumps over (pcs between), run unless skip<i>.
+  struct Skip {
+    uint32_t from, to, else_to, k;  // else part: [to, else_to)
+    uint32_t then_end, merge;       // instructions: the then part's last (else parts), where the paths meet
+    std::vector<uint32_t> writes;   // SGPRs the code writes
+    std::set<uint32_t> else_writes;
+    bool nz;
+  };
+  std::vector<Skip> skips_;
+  bool uses_vote_ = false;  // per-lane: scc was last written from a GPU-side value  // per-lane: gl_SubgroupInvocationID
   bool uses_quad_ = false;        // per-lane: subgroup quad operations (DPP quad_perm)
   void close_guard() {
     if (guard_open_) line("}");
@@ -3494,7 +4001,7 @@ bool run_scalar(const TranslatedShader& shader, ScalarRun& run, std::vector<uint
     for (uint32_t k = 0; k <= insns.size(); ++k) {
       while (next_slot < order.size() && shader.slots[order[next_slot]].instruction == k) {
         const Slot& slot = shader.slots[order[next_slot++]];
-        if (slot.kind == SlotKind::Sgpr) words[slot.offset] = run.sgpr[slot.sgpr];
+        if (slot.kind == SlotKind::Sgpr) words[slot.offset] = slot.sgpr == kScc ? uint32_t{scc} : run.sgpr[slot.sgpr];
         else if (slot.kind != SlotKind::Blocks) {
           run.resolving_written = slot.written;
           run.resolve(slot.kind, &run.sgpr[slot.sgpr], &words[slot.offset]);
@@ -3515,13 +4022,19 @@ bool run_scalar(const TranslatedShader& shader, ScalarRun& run, std::vector<uint
   bool scc = false, stop = false;
   const auto& insns = shader.program.instructions;
   // Slots by instruction (captured when that instruction is reached).
-  std::vector<uint32_t> first(insns.size() + 1, static_cast<uint32_t>(shader.slots.size()));
-  for (uint32_t i = static_cast<uint32_t>(shader.slots.size()); i-- > 0;) first[shader.slots[i].instruction] = i;
+  std::vector<uint32_t> order(shader.slots.size());
+  for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(),
+                   [&](uint32_t x, uint32_t y) { return shader.slots[x].instruction < shader.slots[y].instruction; });
+  std::vector<uint32_t> first(insns.size() + 1, static_cast<uint32_t>(order.size()));
+  for (uint32_t i = static_cast<uint32_t>(order.size()); i-- > 0;) first[shader.slots[order[i]].instruction] = i;
   for (uint32_t k = static_cast<uint32_t>(insns.size()); k-- > 0;) first[k] = std::min(first[k], first[k + 1]);
   // Blocks reached, a bit each (words of 32 from the Blocks slot).
   std::vector<uint32_t> visited(shader.program.block_of.empty()
                                     ? 1
                                     : (*std::max_element(shader.program.block_of.begin(), shader.program.block_of.end()) + 32) / 32);
+  std::map<uint32_t, std::vector<uint32_t>> saves;  // restores index -> saved values
+  std::vector<bool> captured(shader.slots.size());
   int64_t mask_offset = -1;
   for (const Slot& slot : shader.slots)
     if (slot.kind == SlotKind::Blocks) mask_offset = slot.offset;
@@ -3530,11 +4043,28 @@ bool run_scalar(const TranslatedShader& shader, ScalarRun& run, std::vector<uint
       const uint32_t b = shader.program.block_of[k];
       visited[b / 32] |= 1u << (b % 32);
     }
+    for (auto& [at, saved] : saves)
+      if (shader.restores[at].restore_at == k)
+        for (size_t j = 0; j < shader.restores[at].sgprs.size(); ++j) {
+          const uint32_t g = shader.restores[at].sgprs[j];
+          if (g == kScc) scc = saved[j] != 0;
+          else if (g < 128) run.sgpr[g] = saved[j];
+        }
+    for (uint32_t at = 0; at < shader.restores.size(); ++at)
+      if (shader.restores[at].save_at == k) {
+        std::vector<uint32_t> v;
+        for (uint32_t g : shader.restores[at].sgprs) v.push_back(g == kScc ? uint32_t{scc} : g < 128 ? run.sgpr[g] : 0u);
+        saves[at] = std::move(v);
+      }
     // Values the vector instruction at k reads, as they are before it runs.
-    for (uint32_t i = first[k]; i < shader.slots.size() && shader.slots[i].instruction == k; ++i) {
-      const Slot& slot = shader.slots[i];
+    for (uint32_t i = first[k]; i < order.size() && shader.slots[order[i]].instruction == k; ++i) {
+      const Slot& slot = shader.slots[order[i]];
+      if (slot.first_visit) {
+        if (captured[order[i]]) continue;
+        captured[order[i]] = true;
+      }
       if (slot.kind == SlotKind::Blocks) continue;
-      if (slot.kind == SlotKind::Sgpr) words[slot.offset] = run.sgpr[slot.sgpr];
+      if (slot.kind == SlotKind::Sgpr) words[slot.offset] = slot.sgpr == kScc ? uint32_t{scc} : run.sgpr[slot.sgpr];
       else {
         run.resolving_written = slot.written;
         run.resolve(slot.kind, &run.sgpr[slot.sgpr], &words[slot.offset]);
@@ -3549,10 +4079,12 @@ bool run_scalar(const TranslatedShader& shader, ScalarRun& run, std::vector<uint
       else if (n == "s_cbranch_scc1") taken = scc;
       else if (n == "s_cbranch_execz") taken = false;  // all lanes are active
       else if (n == "s_cbranch_execnz") taken = true;
+      else if (n == "s_cbranch_vccz" || n == "s_cbranch_vccnz") taken = false;  // (decided on the GPU, see split_blocks)
       else {
         run.error = std::format("+{:#x}: {} (branch on a per-lane condition)", insns[k].pc, n);
         return false;
       }
+      if (std::find(shader.fall_through.begin(), shader.fall_through.end(), k) != shader.fall_through.end()) taken = false;
       if (taken) {
         const uint32_t target = branch_target(insns[k]);
         uint32_t t = k + 1;

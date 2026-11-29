@@ -514,9 +514,9 @@ class Renderer {
     if (const uint64_t n = presents_ + 1; n >= 64 && (n & (n - 1)) == 0 && memory_.ready()) {
       const auto& m = memory_.stats();
       XBEM_INFO("gpu", "guest memory copy at present {}: {} pages resident ({} MiB), {} uploaded, {} refreshed, "
-                "{} written back ({} merged word by word), {} evicted, {} unmapped, {} misses ({} dropped); {} image descriptors looked up on the "
+                "{} written back ({} merged word by word), {} moved to device memory, {} evicted, {} unmapped, {} misses ({} dropped); {} image descriptors looked up on the "
                 "GPU ({} misses, {} table resets)", n, m.resident, m.resident >> 4, m.uploaded, m.refreshed,
-                m.written_back, m.merged, m.evicted, m.unmapped, m.misses, m.misses_dropped, descriptors_, descriptor_misses_,
+                m.written_back, m.merged, m.promoted, m.evicted, m.unmapped, m.misses, m.misses_dropped, descriptors_, descriptor_misses_,
                 descriptor_table_resets_);
     }
     if (!display_) return;

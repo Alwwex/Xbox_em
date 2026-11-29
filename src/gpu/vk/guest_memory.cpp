@@ -45,6 +45,24 @@ bool GuestMemory::init(Core& core, uint64_t budget_bytes, std::string& error) {
     return false;
   }
   scratch_.resize(kPage);
+  if (const char* e = std::getenv("XBEM_BAR_POOL"); fast_.mapped && (!e || *e != '0')) {
+    const uint64_t mib = std::clamp<uint64_t>(e ? std::strtoull(e, nullptr, 10) : 128, 1, kChunkPages * kPage >> 20);
+    Buffer b = core.create_bar_buffer(mib << 20, kUsage);
+    if (b.mapped && chunks_.size() == 1) {
+      words()[2] = static_cast<uint32_t>(b.address);
+      words()[3] = static_cast<uint32_t>(b.address >> 32);
+      sync(&words()[2]);
+      sync(&words()[3]);
+      chunks_.push_back(b);
+      bar_pages_ = static_cast<uint32_t>((mib << 20) / kPage);
+      for (uint32_t i = bar_pages_; i-- > 0;) bar_free_.push_back(kChunkPages + i);
+      if (pages_.size() < kChunkPages + bar_pages_) pages_.resize(kChunkPages + bar_pages_);
+      budget_pages_ += kChunkPages;  // (the reserved indices of chunk 1)
+      XBEM_INFO("gpu", "guest memory: {} MiB of device memory for pages the GPU reads often", mib);
+    } else {
+      XBEM_WARN("gpu", "guest memory: no device memory for often read pages (BAR)");
+    }
+  }
   return true;
 }
 
@@ -92,18 +110,20 @@ uint32_t GuestMemory::allocate() {
     free_.pop_back();
     return idx;
   }
-  if (pages_.size() < budget_pages_) {
-    const auto idx = static_cast<uint32_t>(pages_.size());
+  if (bar_pages_ && next_page_ == kChunkPages) next_page_ = 2 * kChunkPages;  // chunk 1: the BAR pages
+  if (next_page_ < budget_pages_) {
+    const uint32_t idx = next_page_;
     if (allocate_chunk_for(idx)) {
-      pages_.emplace_back();
+      if (pages_.size() <= idx) pages_.resize(idx + 1);
+      ++next_page_;
       return idx;
     }
-    budget_pages_ = static_cast<uint32_t>(pages_.size());  // the host is out of memory: work with what there is
+    budget_pages_ = next_page_;  // the host is out of memory: work with what there is
   }
   // Full: drop the page unused for longest (never one this submission uses).
   uint32_t best = 0;
   for (uint32_t i = 1; i < pages_.size(); ++i)
-    if (pages_[i].id && pages_[i].last_use < serial_ && (!best || pages_[i].last_use < pages_[best].last_use)) best = i;
+    if (pages_[i].id && pages_[i].last_use < serial_ && !is_bar(i) && (!best || pages_[i].last_use < pages_[best].last_use)) best = i;
   if (!best) {
     if (!budget_logged_)
       XBEM_WARN("gpu", "guest memory budget ({} MiB) used up by one submission - more is read as zeros",
@@ -127,7 +147,7 @@ void GuestMemory::release(uint32_t idx) {
   }
   words()[kWrittenWord + idx / 2] &= idx & 1 ? 0x0000ffffu : 0xffff0000u;
   p = Page{};
-  free_.push_back(idx);
+  (is_bar(idx) ? bar_free_ : free_).push_back(idx);
   --stats_.resident;
 }
 
@@ -138,6 +158,7 @@ bool GuestMemory::require(uint64_t va, uint64_t size) {
     uint32_t* e = entry(p, true);
     if (!e) return any;
     if (*e) {
+      if (pages_[*e].last_use != serial_) ++pages_[*e].uses;
       pages_[*e].last_use = serial_;
       any = true;
       continue;
@@ -160,6 +181,7 @@ bool GuestMemory::require(uint64_t va, uint64_t size) {
     *e = idx;
     sync(e);
     pages_[idx].vas.push_back(p);
+    if (pages_[idx].last_use != serial_) ++pages_[idx].uses;
     pages_[idx].last_use = serial_;
     any = true;
   }
@@ -269,7 +291,47 @@ void GuestMemory::begin_submission() {
     }
     ++stats_.refreshed;
   }
+  if (bar_pages_) promote();
   for (const Alias& a : aliases_) map_alias(a);
+}
+
+// The previous submission has finished (no GPU work reads the pool): pages
+// the last submissions all used move into the BAR chunk, in place of BAR
+// pages unused for a while. Pages the GPU writes stay (their write-back
+// reads them on the CPU).
+void GuestMemory::promote() {
+  constexpr uint32_t kMinUses = 4, kMaxMoves = 512;
+  constexpr uint64_t kIdleSubmissions = 32;
+  std::vector<uint32_t> want;
+  for (uint32_t i = 1; i < pages_.size() && want.size() < kMaxMoves; ++i) {
+    const Page& p = pages_[i];
+    if (p.id && !is_bar(i) && !p.gpu_wrote && p.uses >= kMinUses && p.last_use + 1 == serial_) want.push_back(i);
+  }
+  if (want.empty()) return;
+  std::vector<uint32_t> idle;  // BAR pages to give up, oldest last
+  if (bar_free_.size() < want.size()) {
+    for (uint32_t i = kChunkPages; i < kChunkPages + bar_pages_; ++i)
+      if (pages_[i].id && pages_[i].last_use + kIdleSubmissions < serial_) idle.push_back(i);
+    std::sort(idle.begin(), idle.end(), [&](uint32_t a, uint32_t b) { return pages_[a].last_use > pages_[b].last_use; });
+  }
+  for (const uint32_t from : want) {
+    if (bar_free_.empty()) {
+      if (idle.empty()) break;
+      release(idle.back());
+      ++stats_.evicted;
+      idle.pop_back();
+    }
+    const uint32_t to = bar_free_.back();
+    bar_free_.pop_back();
+    std::memcpy(page_data(to), page_data(from), kPage);
+    pages_[to] = std::move(pages_[from]);
+    pages_[from] = Page{};
+    free_.push_back(from);
+    by_id_[pages_[to].id] = to;
+    for (uint64_t va : pages_[to].vas)
+      if (uint32_t* e = entry(va, false); e && *e == from) *e = to, sync(e);
+    ++stats_.promoted;
+  }
 }
 
 void GuestMemory::end_submission() {
@@ -317,6 +379,7 @@ void GuestMemory::end_submission() {
       const auto idx = static_cast<uint32_t>(i * 2 + h);
       const auto mask = static_cast<uint16_t>(w[i] >> (h * 16));
       if (!mask || !idx || idx >= pages_.size() || !pages_[idx].id) continue;
+      pages_[idx].gpu_wrote = true;
       if (on_write_back && !pages_[idx].vas.empty()) on_write_back(pages_[idx].vas.front(), mask);
       if (auto it = snapshots_.find(idx); it != snapshots_.end()) {
         // Three-way: the guest's bytes now, with the words the GPU changed.

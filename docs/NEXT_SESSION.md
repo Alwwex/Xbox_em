@@ -174,3 +174,21 @@ smaller/async so the scene is not blocked; then black display, green Bink.
   s_cselect_b64 exec, scc loops, s_cbranch_vccz.
 - 716 of 2680 compute shaders (27 %) are still refused by
   XBEM_MAX_GLSL_KB=960 (a dzn-era limit) - worth retrying on NVIDIA.
+- Morning: the hot draw's cost varies a lot with the scene (5-43 ms per
+  run within one session); compare runs by the average over the whole run
+  (b2 19.4 ms, b3 with the BAR table 19.4 ms, b5 with BAR pages 16.0 ms)
+  or better per fragment (XBEM_PS_STATS), never one 10 s window.
+- BAR page pool (XBEM_BAR_POOL=<MiB>, default 128, 0 off): chunk 1 of the
+  guest memory pool is device memory; pages used in >= 4 submissions (and
+  never written by the GPU) move there at begin_submission. The story
+  scene's whole working set is ~184 MiB (2947 pages), BAR left over after
+  table mirror (21 MiB) + data ring (32 MiB) + pool is ~60 MiB.
+- Per-lane PS coverage on a 1500 sample: 36 % -> 46 %: DPP16 quad_perm
+  (subgroupQuadBroadcast), carry add/sub, v_cndmask/carry-in on scalar
+  masks, s_cselect on lane masks (scc via an Sgpr slot with sgpr = kScc),
+  image_store, s_cbranch_vccz/vccnz: the code jumped over runs under
+  `skipN = !subgroupAny(vcc)` (if/else: the then part's last s_branch
+  becomes s_nop, the scalar run goes through both parts, restoring the
+  SGPRs the then part wrote - TranslatedShader::restores; SGPRs the code
+  writes live on the GPU (sdN) from the branch on). Top remaining: scc
+  loops (backward branches) and exec changes inside vcc branches.

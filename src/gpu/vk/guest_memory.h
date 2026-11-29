@@ -70,7 +70,7 @@ class GuestMemory {
 
   struct Stats {
     uint64_t resident = 0, uploaded = 0, refreshed = 0, written_back = 0, merged = 0, evicted = 0, unmapped = 0,
-             conflicts = 0;
+             conflicts = 0, promoted = 0;
     uint64_t misses = 0, misses_dropped = 0;  // pages shaders reached without a copy
   };
   const Stats& stats() const { return stats_; }
@@ -99,6 +99,8 @@ class GuestMemory {
   struct Page {
     uint64_t id = 0;  // platform::pages id; 0 = free
     uint64_t last_use = 0;
+    uint32_t uses = 0;        // submissions that used it (for the move to device memory)
+    bool gpu_wrote = false;   // the GPU wrote it at some point (stays in system memory)
     std::vector<uint64_t> vas;  // 64 KiB guest pages whose table entry names this page
   };
 
@@ -119,6 +121,9 @@ class GuestMemory {
   uint32_t allocate();
   void release(uint32_t idx);
   void forget_range(uint64_t va, uint64_t size);
+  // Pages used in many submissions move to the BAR chunk (device memory).
+  void promote();
+  bool is_bar(uint32_t idx) const { return idx >= gpu::mem::kChunkPages && idx < gpu::mem::kChunkPages + bar_pages_; }
   void clear_missed(uint64_t va, uint64_t size);
   struct Alias {
     uint64_t window, real, size;
@@ -135,6 +140,11 @@ class GuestMemory {
   std::vector<Buffer> chunks_;
   std::vector<Page> pages_;  // by pool index; [0] is the scratch page
   std::vector<uint32_t> free_;
+  // Chunk 1 is device memory the CPU writes through the BAR (XBEM_BAR_POOL
+  // MiB, default 128; 0: none): bar_pages_ pages from index kChunkPages.
+  uint32_t bar_pages_ = 0;
+  uint32_t next_page_ = 1;  // the next index the pool grows by
+  std::vector<uint32_t> bar_free_;
   std::unordered_map<uint64_t, uint32_t> by_id_;
   uint32_t leaves_ = 1;  // leaf 0 is "none"
   uint32_t budget_pages_ = 0;

@@ -61,6 +61,7 @@ struct Slot {
   uint32_t sgpr = 0;         // first SGPR (Buffer: 4, Texture: 8, Sampler: 4 consecutive)
   uint32_t offset = 0;       // first word in the per-draw array
   bool written = false;      // Buffer: the shader stores to it (later scalar reads of it need the results)
+  bool first_visit = false;  // captured the first time the instruction is reached only (loop entry values)
 };
 
 struct DecodedInstruction {
@@ -93,6 +94,17 @@ struct TranslatedShader {
   // (loops, many blocks, lane masks in SGPRs).
   bool wave = false;
   Program program;
+  // Per-lane vcc branches with an else part: the scalar run goes through
+  // both parts; the SGPRs (and scc) the then part wrote are saved when it
+  // starts and restored when the else part starts (instruction indices).
+  struct Restore {
+    uint32_t save_at, restore_at;
+    std::vector<uint32_t> sgprs;
+  };
+  std::vector<Restore> restores;
+  // Branches the scalar run does not take (per-lane loops: their backward
+  // branch - the loop runs on the GPU; one pass on the CPU visits its blocks).
+  std::vector<uint32_t> fall_through;
 };
 
 // Decodes `code` (a captured blob: three metadata words + s_inst_prefetch are
