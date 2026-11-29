@@ -425,17 +425,82 @@ class Renderer {
     return true;
   }
 
+  // ExecuteCommandLists returns once the work is submitted: a thread of its
+  // own waits for the GPU and copies the results back to guest memory, then
+  // runs what waited for them (the queue's fence signals, the lists' memory
+  // writes - render_defer). The next execute or present waits for that
+  // first. The title's thread records its next lists while the GPU runs.
+  // XBEM_SYNC_EXECUTE=1: every execute waits for its work.
   void execute(const std::vector<RecordedCommand>& commands) {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
+    wait_idle(lock);
     begin();
     resolve_descriptor_misses();
     for (const RecordedCommand& c : commands) command(c);
     end_rendering();
-    submit();
+    static const bool sync = [] {
+      const char* e = std::getenv("XBEM_SYNC_EXECUTE");
+      return e && *e == '1';
+    }();
+    if (sync || !recording_) {
+      submit();
+      return;
+    }
+    inflight_result_ = queue_work();
+    inflight_ = true;
+    start_completer();
+    work_cv_.notify_one();
   }
 
-  void present() {
+  bool defer(std::function<void()> fn) {
     std::lock_guard lock(mutex_);
+    if (!inflight_) return false;
+    on_done_.push_back(std::move(fn));
+    return true;
+  }
+
+  void wait_idle(std::unique_lock<std::mutex>& lock) {
+    if (!inflight_) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    idle_cv_.wait(lock, [this] { return !inflight_; });
+    gpu_wait_us_ += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+  }
+
+  void start_completer() {
+    if (completer_started_) return;
+    completer_started_ = true;
+    std::thread([this] {
+      for (;;) {
+        std::unique_lock lock(mutex_);
+        work_cv_.wait(lock, [this] { return inflight_ && !inflight_waiting_; });
+        inflight_waiting_ = true;
+        lock.unlock();
+        // (only this thread touches the fence while work is in flight)
+        if (inflight_result_ == VK_SUCCESS)
+          core_.fn().vkWaitForFences(core_.device(), 1, &fence_, VK_TRUE, UINT64_MAX);
+        lock.lock();
+        finish_work(inflight_result_, false);
+        // Under the lock: a signal made at once after this (nothing in
+        // flight) must not overtake these.
+        for (auto& fn : on_done_) fn();
+        on_done_.clear();
+        inflight_ = inflight_waiting_ = false;
+        lock.unlock();
+        idle_cv_.notify_all();
+      }
+    }).detach();
+  }
+
+  bool inflight_ = false, inflight_waiting_ = false, completer_started_ = false;
+  VkResult inflight_result_ = VK_SUCCESS;
+  std::vector<std::function<void()>> on_done_;
+  std::condition_variable work_cv_, idle_cv_;
+  std::chrono::steady_clock::time_point submit_started_;
+
+  void present() {
+    std::unique_lock lock(mutex_);
+    wait_idle(lock);
     if (const uint64_t n = presents_ + 1; n >= 64 && (n & (n - 1)) == 0 && memory_.ready()) {
       const auto& m = memory_.stats();
       XBEM_INFO("gpu", "guest memory copy at present {}: {} pages resident ({} MiB), {} uploaded, {} refreshed, "
@@ -619,14 +684,26 @@ class Renderer {
 
   void submit() {
     if (!recording_) return;
+    finish_work(queue_work(), true);
+  }
+
+  // The recorded work to the GPU (without waiting).
+  VkResult queue_work() {
     const auto& f = core_.fn();
     f.vkEndCommandBuffer(cmd_);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd_;
     for (const auto& [a, b] : gpu_output_) memory_.snapshot(a, b - a);
-    const auto started = std::chrono::steady_clock::now();
-    VkResult r = f.vkQueueSubmit(core_.queue(), 1, &si, fence_);
+    submit_started_ = std::chrono::steady_clock::now();
+    return f.vkQueueSubmit(core_.queue(), 1, &si, fence_);
+  }
+
+  // Waits for the work queue_work() submitted and takes its results back
+  // into guest memory; `counted`: the wait counts as the caller's.
+  void finish_work(VkResult r, bool counted) {
+    const auto& f = core_.fn();
+    const auto started = submit_started_;
     if (r == VK_SUCCESS) r = f.vkWaitForFences(core_.device(), 1, &fence_, VK_TRUE, UINT64_MAX);
     f.vkResetFences(core_.device(), 1, &fence_);
     if (r == VK_SUCCESS) gpu_profile_collect();
@@ -678,8 +755,9 @@ class Renderer {
     learn_wave_cost(static_cast<double>(ms));
     gpu_output_.clear();
     // Every ~10 s: how much of the time went into waiting for the GPU.
-    gpu_wait_us_ += static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
+    if (counted)
+      gpu_wait_us_ += static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
     ++gpu_submissions_;
     const auto now = std::chrono::steady_clock::now();
     if (stats_since_ == std::chrono::steady_clock::time_point{}) stats_since_ = now;
@@ -2879,6 +2957,8 @@ void render_present() {
   if (g_renderer) g_renderer->present();
 }
 
+bool render_defer(std::function<void()> fn) { return g_renderer && g_renderer->defer(std::move(fn)); }
+
 }  // namespace xbem::hle::d3d12
 
 #else  // no Vulkan headers at build time
@@ -2889,6 +2969,7 @@ bool render_active() { return false; }
 int render_warm(const std::string&, unsigned) { return 1; }
 void render_execute(const std::vector<RecordedCommand>&) {}
 void render_present() {}
+bool render_defer(std::function<void()>) { return false; }
 }  // namespace xbem::hle::d3d12
 
 #endif

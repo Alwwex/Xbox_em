@@ -250,7 +250,13 @@ uint64_t XBEM_GUEST_ABI queue_method(ProbeObject* self, uint64_t a0, uint64_t a1
   if (is_fence(first)) {
     const bool wait = Slot == 15 || Slot == 17;
     probe_log(self, Slot, std::format("{}(fence, {}) [by shape]", wait ? "Wait" : "Signal", a1), ret);
-    if (!wait) fence_signal(fence_of(first), a1);
+    if (!wait) {
+      // After the renderer's submission in flight, if any (its results are
+      // copied back to guest memory first).
+      FenceState* f = fence_of(first);
+      const uint64_t value = a1;
+      if (!render_defer([f, value] { fence_signal(f, value); })) fence_signal(f, value);
+    }
     return S_OK;
   }
   if (a0 >= 1 && a0 <= 256 && a1 >= 0x10000 && a1 < 0x800000000000ull && (Slot == 10 || Slot == 12)) {
@@ -830,26 +836,37 @@ void capture_execute(ProbeObject* queue, uint64_t count, uint64_t lists) {
 }
 
 // The memory writes of executed lists (GPU work completes at submission).
+void apply_list_writes(const std::vector<MemoryWrite>& writes) {
+  for (const MemoryWrite& w : writes) {
+    if (w.timestamp) {
+      const uint64_t ticks = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch()).count() / 10);  // 100 MHz
+      check_gpu_write(w.address, 8, "list timestamp write (slot 72)");
+      platform::safe_write(w.address, &ticks, 8);
+    } else {
+      const uint32_t v = static_cast<uint32_t>(w.value);
+      check_gpu_write(w.address, 4, "list value write (slot 71)");
+      platform::safe_write(w.address, &v, 4);
+    }
+  }
+}
+
+// The writes are taken from the lists now (the title may record them anew
+// once ExecuteCommandLists returns) and made when the renderer's
+// submission of them completes, or at once when nothing is on the GPU.
 void perform_list_writes(uint64_t count, uint64_t lists) {
+  std::vector<MemoryWrite> writes;
   for (uint64_t i = 0; i < count; ++i) {
     const uint64_t p = read_guest<uint64_t>(lists + i * 8);
     if (!is_probe_object(p)) continue;
     ListRecord* r = list_record_of(reinterpret_cast<ProbeObject*>(p));
     if (!r) continue;
     std::lock_guard lock(r->mutex);
-    for (const MemoryWrite& w : r->writes) {
-      if (w.timestamp) {
-        const uint64_t ticks = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   std::chrono::steady_clock::now().time_since_epoch()).count() / 10);  // 100 MHz
-        check_gpu_write(w.address, 8, "list timestamp write (slot 72)");
-        platform::safe_write(w.address, &ticks, 8);
-      } else {
-        const uint32_t v = static_cast<uint32_t>(w.value);
-        check_gpu_write(w.address, 4, "list value write (slot 71)");
-        platform::safe_write(w.address, &v, 4);
-      }
-    }
+    writes.insert(writes.end(), r->writes.begin(), r->writes.end());
   }
+  if (writes.empty()) return;
+  auto shared = std::make_shared<std::vector<MemoryWrite>>(std::move(writes));
+  if (!render_defer([shared] { apply_list_writes(*shared); })) apply_list_writes(*shared);
 }
 
 // Hands the commands of executed lists to the renderer, all lists of the

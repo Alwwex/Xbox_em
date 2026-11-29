@@ -4,6 +4,7 @@
 // Vulkan renderer (d3d12_render.cpp).
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <mutex>
 #include <vector>
@@ -68,6 +69,10 @@ int render_warm(const std::string& dir, unsigned threads);
 bool render_active();
 void render_execute(const std::vector<RecordedCommand>& commands);
 void render_present();
+// Runs `fn` when the renderer's submission now on the GPU completes (after
+// its results are back in guest memory); false when nothing is in flight -
+// the caller runs it itself.
+bool render_defer(std::function<void()> fn);
 
 // Typed objects (null when `p` is not one).
 ResourceState* resource_of(uint64_t p);
