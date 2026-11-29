@@ -192,3 +192,29 @@ smaller/async so the scene is not blocked; then black display, green Bink.
   SGPRs the then part wrote - TranslatedShader::restores; SGPRs the code
   writes live on the GPU (sdN) from the branch on). Top remaining: scc
   loops (backward branches) and exec changes inside vcc branches.
+- Rare guest crash (runs s4, m1; ~1 in 6): exe+0x4da8890 `mov r11,
+  [rdi+r10*8]` with r10 = r8 + 8, r8 = 0x7dcf25a1. The caller's loop
+  (0x43c6bea..0x43c6cb2) passes its counter r13d as r8 and counts to at
+  most 255 (count = top byte of a table dword, fn 0x5387c70) - r13 was
+  clobbered by a callee in the loop body (0x55db994 = on-demand TLS init
+  calling TLS constructors through CFG dispatch, 0x4da8830, 0x4e96b00 -
+  the last has a virtual call). The emulator's signal handlers only write
+  RAX/RIP/EFLAGS. Next: tracepoints at 0x43c6bf3/0x43c6c01/0x43c6c14 (the
+  crash report shows their last hits' r13).
+- Bink cutscene: movies.rpf IS read now (ReadFile, OVERLAPPED, ~1.2 MiB
+  pieces, run m1 with --log-reads movies) - the missing/green cutscene is
+  on the texture side.
+- After the per-lane work the GPU is busy only 5-13 % of the time in the
+  story scene; ~8-10 frame events/s - the limit is CPU-side now
+  (XBEM_PROFILE=30 for a sampled CPU profile).
+- Crash at exe+0x4da8890 (render job threads 360-376, affinity 0x1f00,
+  loading screen ~60-180 s; most runs now): always object 0x146c3f8d80;
+  r13 (loop counter, zeroed just before) or r8 (set from r13 by the
+  instruction right before the call) hold garbage at the call - with
+  conditional tracepoints r13 was 0 at 0x43c6bea/bf3/bf9 in all hits, yet
+  r8 at 0x4da8830 was a stale host pointer. Ruled out: async DirectStorage
+  (crashes with XBEM_DSTORAGE_SYNC=1), heap neighbours of TLS blocks (own
+  pages now), the 64 KiB malloc'd signal stack (1 MiB mmap + guard now),
+  GPU write-back (0 pages written back in crashing runs). Next: run with
+  XBEM_CRASH_DUMP=1443c6b90:80,144da8830:70 to see whether the live code
+  differs from the file.

@@ -1160,6 +1160,8 @@ std::atomic<bool> g_guarded_ready{false};
 // (volatile, with signal fences around the copy: the compiler knows memcpy
 // does not read it and dropped the store before it)
 thread_local sigjmp_buf* volatile t_guard = nullptr;
+uint64_t g_crash_dumps[8][2];
+int g_crash_dump_count = 0;
 
 void crash_handler(int sig, siginfo_t* info, void* ctx_raw) {
 #if defined(__x86_64__)
@@ -1284,6 +1286,21 @@ void crash_handler(int sig, siginfo_t* info, void* ctx_raw) {
       o += std::snprintf(o, 8, i == 16 ? " [%02x]" : " %02x", code[i]);
     std::snprintf(o, 4, "\n");
     write_str(line);
+  }
+
+  // XBEM_CRASH_DUMP=ADDR:LEN[,ADDR:LEN...] (hex): memory as it is at the
+  // crash, e.g. code the title or the emulator may have changed.
+  for (int k = 0; k < g_crash_dump_count; ++k) {
+    uint8_t b[16];
+    for (uint64_t at = g_crash_dumps[k][0]; at < g_crash_dumps[k][0] + g_crash_dumps[k][1]; at += 16) {
+      if (!safe_read_syscall(at, b, 16)) break;
+      char* o = line;
+      o += std::snprintf(o, 32, "  %012llx:", static_cast<unsigned long long>(at));
+      for (int i = 0; i < 16; ++i) o += std::snprintf(o, 8, " %02x", b[i]);
+      std::snprintf(o, 4, "\n");
+      if (at == g_crash_dumps[k][0]) write_str("Memory (XBEM_CRASH_DUMP):\n");
+      write_str(line);
+    }
   }
 
   // A jump/call to a bad address (e.g. a NULL function pointer): show the
@@ -1532,6 +1549,17 @@ void unregister_dump_thread() {
 
 void install_crash_handler(AddressDescriber describer) {
   g_describer = describer;
+  if (const char* e = std::getenv("XBEM_CRASH_DUMP")) {
+    for (const char* p = e; *p && g_crash_dump_count < 8;) {
+      char* end;
+      const uint64_t a = std::strtoull(p, &end, 16);
+      if (*end != ':') break;
+      const uint64_t n = std::strtoull(end + 1, &end, 16);
+      g_crash_dumps[g_crash_dump_count][0] = a;
+      g_crash_dumps[g_crash_dump_count++][1] = std::min<uint64_t>(n, 0x400);
+      p = *end == ',' ? end + 1 : end;
+    }
+  }
   struct sigaction sa;
   std::memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = crash_handler;
@@ -1554,12 +1582,19 @@ int guarded_read(void* dst, const void* src, size_t size) {
 }
 
 void setup_thread_signal_stack() {
-  constexpr size_t kSize = 64 * 1024;
+  // Its own mapping with a guard page below it: on the heap, a handler that
+  // went deeper than the stack (nested signals, large XSAVE frames) silently
+  // overwrote the neighbouring allocation - another thread's signal stack,
+  // whose saved registers that thread then returned to.
+  constexpr size_t kSize = 1024 * 1024, kGuard = 64 * 1024;
+  void* m = mmap(nullptr, kSize + kGuard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (m == MAP_FAILED) return;  // intentionally never unmapped: lives as long as the thread
+  mprotect(m, kGuard, PROT_NONE);
   stack_t ss;
-  ss.ss_sp = std::malloc(kSize);  // intentionally never freed: lives as long as the thread
+  ss.ss_sp = static_cast<uint8_t*>(m) + kGuard;
   ss.ss_size = kSize;
   ss.ss_flags = 0;
-  if (ss.ss_sp) sigaltstack(&ss, nullptr);
+  sigaltstack(&ss, nullptr);
 }
 
 }  // namespace xbem::platform

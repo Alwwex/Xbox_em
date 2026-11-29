@@ -778,8 +778,15 @@ void Process::allocate_tls_blocks(GuestThread& t, const std::vector<LoadedModule
     const size_t align = m->tls_alignment;
     const size_t template_size = static_cast<size_t>(m->tls_template_end - m->tls_template_start);
     const size_t size = platform::align_up(std::max<size_t>(m->tls_block_size(), 16), align);
-    auto* block = static_cast<uint8_t*>(::operator new(size, std::align_val_t(align)));
-    std::memset(block, 0, size);
+    // Pages of its own (zeroed), away from the host heap: a heap overrun
+    // next to it would corrupt the title's per-thread state silently.
+    auto* block = static_cast<uint8_t*>(platform::map_anywhere(
+        platform::align_up(size, platform::page_size()), std::max<size_t>(align, platform::page_size()),
+        platform::Prot::RW));
+    if (!block) {
+      block = static_cast<uint8_t*>(::operator new(size, std::align_val_t(align)));
+      std::memset(block, 0, size);
+    }
     if (template_size) std::memcpy(block, reinterpret_cast<const void*>(m->tls_template_start), template_size);
     t.tls_array[m->tls_index] = block;
   }
